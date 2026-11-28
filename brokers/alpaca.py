@@ -4,7 +4,7 @@ account works the same way with its own keys. Reads /v2/account and
 
 import requests
 
-from brokers import BrokerError, derive, last4, num, pace, quote_result, quote_row, quotes_off, quotes_refused
+from brokers import BrokerError, derive, last4, num, option_contract, pace, quote_result, quote_row, quotes_off, quotes_refused
 
 META = {
     "label": "Alpaca",
@@ -124,3 +124,52 @@ def quote(client, code, exch=None):
     book = {"buy": [{"price": q.get("bp"), "quantity": q.get("bs")}], "sell": [{"price": q.get("ap"), "quantity": q.get("as")}]}
     return quote_result(client, quote_row(code, exch or "US", t.get("p"), (j.get("prevDailyBar") or {}).get("c"),
                                           d.get("o"), d.get("h"), d.get("l"), book, d.get("v")))
+
+
+# ---- option chains for Flow ------------------------------------------------------
+def _occ_parts(symbol):
+    """AAPL261218C00250000 -> ("2026-12-18", "C", 250.0), or None."""
+    body = symbol[-15:]
+    try:
+        return f"20{body[0:2]}-{body[2:4]}-{body[4:6]}", body[6], int(body[7:]) / 1000
+    except (ValueError, IndexError):
+        return None
+
+
+def option_chain(client, sym, window_days=90):
+    """The chain on one US name from Alpaca's Market Data API, GET
+    /v1beta1/options/snapshots/{underlying} (the option chain endpoint: latest trade, latest
+    quote, implied volatility and greeks per contract, up to 1,000 a page). The official OPRA
+    feed needs Alpaca's paid plan; without it the free "indicative" feed answers, where
+    "trades are delayed" and quotes are modified, and Flow says so. The snapshot carries no
+    open interest; Flow fills it from the public record. Returns None for no listed options."""
+    from datetime import date, timedelta
+    s = str(sym).upper().replace(".", "")
+    params = {"limit": 1000, "expiration_date_gte": (date.today() + timedelta(days=1)).isoformat(),
+              "expiration_date_lte": (date.today() + timedelta(days=window_days)).isoformat()}
+    feed = client.get("option_feed") or "opra"
+    out, token, pages = [], None, 0
+    while pages < 6:
+        pace("alpaca-chain", 0.35)
+        q = dict(params, feed=feed, **({"page_token": token} if token else {}))
+        r = requests.get(f"{DATA}/v1beta1/options/snapshots/{s}", headers=client["headers"], params=q, timeout=20)
+        if r.status_code == 403 and feed == "opra":
+            feed = client["option_feed"] = "indicative"   # no OPRA plan on this key: the free feed
+            continue
+        if r.status_code != 200:
+            raise BrokerError(f"Alpaca answered {r.status_code} for the {s} option chain.")
+        j = r.json() or {}
+        for occ, snap in (j.get("snapshots") or {}).items():
+            parts = _occ_parts(occ)
+            if not parts or occ[:-15] != s:
+                continue                         # adjusted roots after a corporate action
+            q_, t_, d_ = snap.get("latestQuote") or {}, snap.get("latestTrade") or {}, snap.get("dailyBar") or {}
+            out.append(option_contract(parts[0], parts[1], parts[2], bid=q_.get("bp"), ask=q_.get("ap"),
+                                       last=t_.get("p"), vol=d_.get("v") if d_ else None,
+                                       iv=snap.get("impliedVolatility"),
+                                       delta=(snap.get("greeks") or {}).get("delta")))
+        token, pages = j.get("next_page_token"), pages + 1
+        if not token:
+            break
+    rows = [c for c in out if c]
+    return {"spot": None, "contracts": rows, "feed": "live" if feed == "opra" else "indicative"} if rows else None

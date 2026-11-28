@@ -18,6 +18,13 @@ Adjusted series (a root like 2AAPL after a corporate action) are left out:
 their deliverable is not 100 plain shares. Twenty refusals in a row (a block,
 an error page, the network) stop the sweep and pause the reader for six hours,
 so a closed door is never hammered. Describe-only: no thesis call.
+
+A US broker that serves option chains (brokers/<file>.option_chain: Tradier,
+Alpaca) is read first, through the reader's own connection on this computer:
+prices, volume and implied volatility come back, and with them the expected
+move, the skew, put/call by volume and the unusual strikes. Open interest the
+broker does not carry is taken from the public record. A name the broker
+cannot answer falls back to the public record alone.
 """
 
 import json
@@ -131,16 +138,32 @@ def prune_snapshots():
         pass
 
 
+def _mid(c):
+    b, a = c.get("bid"), c.get("ask")
+    if b and a and a >= b:
+        return (a + b) / 2
+    return c.get("last") or 0
+
+
 def analyze(sym, contracts, prev_date, prev_oi, spot=None):
+    """Positioning from one chain. Open interest alone gives put/call, the walls, the biggest
+    positions and the builds. When the contracts carry prices, volume or implied volatility
+    (a broker's chain), the expected move, the skew, put/call by volume and the unusual
+    strikes come back too; without them those stay None and the page leaves them out."""
     calls = [c for c in contracts if c["cp"] == "C"]
     puts = [c for c in contracts if c["cp"] == "P"]
-    call_oi, put_oi = sum(c["oi"] for c in calls), sum(c["oi"] for c in puts)
+    call_oi, put_oi = sum(c.get("oi") or 0 for c in calls), sum(c.get("oi") or 0 for c in puts)
+    has_vol = any(c.get("vol") is not None for c in contracts)
+    has_px = any(c.get("bid") or c.get("ask") or c.get("last") for c in contracts)
+    has_iv = any(c.get("iv") for c in contracts)
+    call_vol = sum(c.get("vol") or 0 for c in calls) if has_vol else None
+    put_vol = sum(c.get("vol") or 0 for c in puts) if has_vol else None
 
     # OI walls: the strikes where positioning is stacked (near-term window)
     def _wall(rows):
         agg = {}
         for c in rows:
-            agg[c["strike"]] = agg.get(c["strike"], 0) + c["oi"]
+            agg[c["strike"]] = agg.get(c["strike"], 0) + (c.get("oi") or 0)
         agg = {k: v for k, v in agg.items() if v > 0}
         if not agg:
             return None
@@ -148,13 +171,67 @@ def analyze(sym, contracts, prev_date, prev_oi, spot=None):
         return {"strike": k, "oi": agg[k]}
 
     # the biggest standing positions: single contracts with the most open interest
-    biggest = sorted((c for c in contracts if c["oi"] > 0), key=lambda c: -c["oi"])[:8]
+    biggest = sorted((c for c in contracts if (c.get("oi") or 0) > 0), key=lambda c: -c["oi"])[:8]
     biggest = [{"exp": c["exp"], "cp": c["cp"], "strike": c["strike"], "oi": c["oi"]} for c in biggest]
+
+    today = datetime.now().date()
+    expiries = sorted({c["exp"] for c in contracts})
+
+    # ATM straddle on the nearest expiry at least 2 days out = the move the market has paid for
+    exp_move = None
+    if has_px and spot:
+        for e in expiries:
+            dte = (datetime.strptime(e, "%Y-%m-%d").date() - today).days
+            if dte < 2:
+                continue
+            ec = [c for c in calls if c["exp"] == e]
+            ep = [c for c in puts if c["exp"] == e]
+            if not ec or not ep:
+                continue
+            k = min((c["strike"] for c in ec), key=lambda s: abs(s - spot))
+            cm = next((_mid(c) for c in ec if c["strike"] == k), 0)
+            pm = next((_mid(c) for c in ep if c["strike"] == k), 0)
+            if cm and pm:
+                exp_move = {"exp": e, "dte": dte, "pct": round((cm + pm) / spot * 100, 2), "strike": k}
+                break
+
+    # 5% skew on the first expiry 20 days or more out: put IV minus call IV
+    skew = None
+    if has_iv and spot:
+        for e in expiries:
+            dte = (datetime.strptime(e, "%Y-%m-%d").date() - today).days
+            if dte < 20:
+                continue
+            pv = [c for c in puts if c["exp"] == e and c.get("iv")]
+            cv = [c for c in calls if c["exp"] == e and c.get("iv")]
+            if len(pv) < 3 or len(cv) < 3:
+                continue
+            p_iv = min(pv, key=lambda c: abs(c["strike"] - spot * 0.95))["iv"]
+            c_iv = min(cv, key=lambda c: abs(c["strike"] - spot * 1.05))["iv"]
+            skew = {"exp": e, "put_iv": round(p_iv * 100, 1), "call_iv": round(c_iv * 100, 1),
+                    "pts": round((p_iv - c_iv) * 100, 1)}
+            break
+
+    # unusual strikes: today's volume at least twice the open interest, with real premium.
+    # Contracts expiring today are left out: same-day volume is churn, not positioning.
+    unusual = []
+    if has_vol and has_px:
+        today_s = today.strftime("%Y-%m-%d")
+        for c in contracts:
+            v, oi = c.get("vol") or 0, c.get("oi") or 0
+            if c["exp"] > today_s and v >= 200 and v >= 2 * max(oi, 1):
+                prem = _mid(c) * v * 100
+                if prem >= 25_000:
+                    unusual.append({"exp": c["exp"], "cp": c["cp"], "strike": c["strike"],
+                                    "vol": v, "oi": oi, "prem": round(prem)})
+        unusual.sort(key=lambda u: -u["prem"])
 
     # day-over-day OI builds vs the previous snapshot
     builds = []
     if prev_oi:
         for c in contracts:
+            if c.get("oi") is None:
+                continue
             d = c["oi"] - prev_oi.get(_key(c), 0)
             if d >= 250:
                 builds.append({"exp": c["exp"], "cp": c["cp"], "strike": c["strike"],
@@ -164,10 +241,12 @@ def analyze(sym, contracts, prev_date, prev_oi, spot=None):
     return {
         "symbol": sym, "spot": spot,
         "pcr_oi": round(put_oi / call_oi, 2) if call_oi else None,
-        "call_oi": call_oi, "put_oi": put_oi,
+        "pcr_vol": round(put_vol / call_vol, 2) if call_vol else None,
+        "call_oi": call_oi, "put_oi": put_oi, "call_vol": call_vol, "put_vol": put_vol,
         "call_wall": _wall(calls), "put_wall": _wall(puts),
-        "expiries": len({c["exp"] for c in contracts}),
+        "expiries": len(expiries),
         "biggest": biggest,
+        "exp_move": exp_move, "skew": skew, "unusual": unusual[:8],
         "builds": builds[:8], "builds_vs": prev_date,
     }
 
@@ -188,44 +267,94 @@ def _pause():
         pass
 
 
-def build(symbols, held, spot=None):
+def merge_oi(contracts, record):
+    """Fill open interest the broker did not carry from the public record's contracts."""
+    if not record or record == REFUSED:
+        return contracts
+    oi = {_key(c): c["oi"] for c in record}
+    for c in contracts:
+        if c.get("oi") is None:
+            c["oi"] = oi.get(_key(c))
+    return contracts
+
+
+def _from_broker(broker, sym):
+    """One name through the broker's own chain -> (contracts, spot, feed), or None to fall back.
+    Contracts outside the window, or expiring today, are dropped, as the public record's are."""
+    try:
+        got = broker["chain"](sym)
+    except Exception:  # noqa: BLE001  any broker trouble: this name falls back to the public record
+        broker["misses"] = broker.get("misses", 0) + 1
+        return None
+    if not got or not got.get("contracts"):
+        return None
+    broker["misses"] = 0
+    today = datetime.now().date()
+    horizon = (today + timedelta(days=WINDOW_DAYS)).strftime("%Y-%m-%d")
+    today_s = today.strftime("%Y-%m-%d")
+    cs = [c for c in got["contracts"] if today_s < c["exp"] <= horizon]
+    return (cs, got.get("spot"), got.get("feed") or "live") if cs else None
+
+
+def build(symbols, held, spot=None, broker=None):
     """Snapshot + analyze every name; about a second between names keeps the source happy.
-    `spot` is an optional symbol -> price lookup for the ladder; the figures stand without it."""
+    `spot` is an optional symbol -> price lookup for the ladder; the figures stand without it.
+    `broker` is {"label": "Tradier", "chain": callable(sym)} when the reader's US broker serves
+    option chains; it is asked first, and three failures in a row stop asking it this sweep."""
     day = datetime.now().strftime("%Y-%m-%d")
     out = {"names": [], "skipped": [], "window_days": WINDOW_DAYS,
-           "ts": datetime.now().strftime("%Y-%m-%d %H:%M"), "stopped": False}
-    if _paused():
-        out["stopped"] = True
-        return out
+           "ts": datetime.now().strftime("%Y-%m-%d %H:%M"), "stopped": False,
+           "broker": broker["label"] if broker else None}
     prune_snapshots()
+    record_paused = _paused()
     refused = 0
     for sym in symbols:
-        chain = fetch_chain(sym)
-        if chain == REFUSED:
-            refused += 1
-            out["skipped"].append(sym)
-            if refused >= BREAKER:
-                _pause()
-                out["stopped"] = True
-                break
-            time.sleep(1.0)
-            continue
-        refused = 0
-        if chain is None:
-            out["skipped"].append(sym)
-            time.sleep(0.4)
-            continue
+        via = None
+        if broker and broker.get("misses", 0) < 3:
+            via = _from_broker(broker, sym)
+        if via:
+            chain, px, feed = via
+            if any(c.get("oi") is None for c in chain) and not record_paused:
+                rec = fetch_chain(sym)
+                chain = merge_oi(chain, rec if isinstance(rec, list) else None)
+                time.sleep(0.4)
+        else:
+            if record_paused:
+                out["skipped"].append(sym)
+                continue
+            chain = fetch_chain(sym)
+            if chain == REFUSED:
+                refused += 1
+                out["skipped"].append(sym)
+                if refused >= BREAKER:
+                    _pause()
+                    record_paused = True
+                    out["stopped"] = not broker
+                time.sleep(1.0)
+                continue
+            refused = 0
+            if chain is None:
+                out["skipped"].append(sym)
+                time.sleep(0.4)
+                continue
+            px, feed = None, None
         prev_date, prev_oi = load_prev_snapshot(sym, day)
-        save_snapshot(sym, chain, day)
-        px = None
-        if spot:
+        with_oi = [c for c in chain if c.get("oi") is not None]
+        if with_oi:
+            save_snapshot(sym, with_oi, day)
+        if px is None and spot:
             try:
                 px = spot(sym)
             except Exception:  # noqa: BLE001
                 px = None
         m = analyze(sym, chain, prev_date, prev_oi, px)
         m["held"] = sym in held
+        m["source"] = "broker" if feed else "record"
+        m["feed"] = feed
         out["names"].append(m)
-        time.sleep(1.0)
+        if not feed:
+            time.sleep(1.0)
+    if record_paused and not out["names"]:
+        out["stopped"] = True
     out["names"].sort(key=lambda n: (not n["held"], n["symbol"]))
     return out

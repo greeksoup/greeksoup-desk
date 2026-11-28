@@ -31,6 +31,8 @@ main{max-width:1420px;margin:0 auto;padding:20px 22px}
   background:rgba(237,90,36,.16);color:var(--accent);letter-spacing:.05em}
 .nm-h .right2{margin-left:auto;font-size:11px;color:var(--muted)}
 .nm-h .rm{background:none;border:0;color:var(--muted);cursor:pointer;font-size:11px;padding:0 4px} .nm-h .rm:hover{color:var(--neg)}
+.stats.s5{grid-template-columns:repeat(5,1fr)}
+.feed{font-size:9.5px;color:var(--muted);padding:5px 15px 0;letter-spacing:.02em}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:11px 15px;
   border-bottom:1px solid var(--line)}
 .st .l{font-size:8.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted)}
@@ -82,7 +84,9 @@ footer{max-width:1420px;margin:26px auto 0;padding:14px 22px;border-top:1px soli
   a name added below goes on Watch · US and is read within a minute. <b style="color:var(--ink2)">Biggest
   positions</b> are the single contracts with the most open interest. <b style="color:var(--ink2)">OI builds</b>
   compare open interest against the previous daily snapshot on disk, so they appear from a name's second
-  covered day. Describes positioning only; it makes no call.</div>
+  covered day. <span id="src">Connect a US broker that serves option chains (Tradier or Alpaca) on Settings and
+  its live prices, volume and implied volatility add the expected move, the skew and the unusual strikes. </span>Describes
+  positioning only; it makes no call.</div>
   <form id="addf" style="display:flex;gap:8px;align-items:center;margin:-6px 0 16px;flex-wrap:wrap">
     <span style="position:relative;display:inline-block"><input id="addc" placeholder="Add a US name or company, like COST" maxlength="12" autocomplete="off" spellcheck="false"
       style="background:var(--panel2);color:var(--ink);border:1px solid var(--line2);border-radius:7px;padding:6px 10px;font:inherit;font-size:12.5px;width:250px;text-transform:uppercase"></span>
@@ -93,14 +97,43 @@ footer{max-width:1420px;margin:26px auto 0;padding:14px 22px;border-top:1px soli
 </main>
 <footer>Put/call = open interest in puts divided by open interest in calls, across the window. Walls = the
 strikes with the most open interest in the window; dealer hedging tends to pin near big walls into expiry.
-Open interest counts contracts still open at the last close, so it moves once a day.</footer>
+Open interest counts contracts still open at the last close, so it moves once a day. On cards read through
+your broker: expected move = the at-the-money straddle on the nearest expiry at least two days out, the move the
+market has paid for; skew = 5% out-of-the-money put implied volatility minus 5% out-of-the-money call implied
+volatility on the first expiry 20 days or more out.</footer>
 
 <script>
 "use strict";
 let WIN=90;
 const kfmt=v=>v>=1e6?(v/1e6).toFixed(1)+"M":v>=1e3?(v/1e3).toFixed(1)+"k":""+v;
 const strike=s=>s.toLocaleString("en-US",{maximumFractionDigits:2});
+const money=v=>v>=1e6?"$"+(v/1e6).toFixed(1)+"M":"$"+Math.round(v/1e3)+"k";
+let BROKER=null;
+// where a card's figures came from: the reader's own broker (live, delayed or indicative) or the
+// public record of open interest (the last close)
+function feedLine(n){
+  if(n.source==="broker"){
+    const how=n.feed==="live"?"live":n.feed==="indicative"?"indicative (trades delayed, quotes modified)":"15 minutes delayed";
+    return `${how} from ${BROKER||"your broker"}`;
+  }
+  return "open interest at the last close";
+}
 function statHTML(n){
+  if(n.source==="broker"){
+    const em=n.exp_move, sk=n.skew;
+    return `<div class="stats s5">
+    <div class="st"><div class="l">Put/call · OI</div><div class="v mono">${n.pcr_oi==null?"—":n.pcr_oi.toFixed(2)}</div>
+      <div class="m mono">${kfmt(n.put_oi)}P/${kfmt(n.call_oi)}C</div></div>
+    <div class="st"><div class="l">Put/call · vol</div><div class="v mono">${n.pcr_vol==null?"—":n.pcr_vol.toFixed(2)}</div>
+      <div class="m mono">${n.put_vol==null?"":kfmt(n.put_vol)+"P/"+kfmt(n.call_vol)+"C"}</div></div>
+    <div class="st"><div class="l">Expected move</div><div class="v mono">${em?"±"+em.pct.toFixed(1)+"%":"—"}</div>
+      <div class="m mono">${em?em.exp.slice(5)+" · "+em.dte+"d":""}</div></div>
+    <div class="st"><div class="l">Skew</div><div class="v mono ${sk&&sk.pts>5?"neg":""}">${sk?(sk.pts>=0?"+":"")+sk.pts.toFixed(1):"—"}</div>
+      <div class="m mono">${sk?sk.put_iv.toFixed(0)+"p/"+sk.call_iv.toFixed(0)+"c":""}</div></div>
+    <div class="st"><div class="l">Expiries</div><div class="v mono">${n.expiries}</div>
+      <div class="m mono">in ${WIN} days</div></div>
+  </div>`;
+  }
   return `<div class="stats">
     <div class="st"><div class="l">Put/call · OI</div><div class="v mono">${n.pcr_oi==null?"—":n.pcr_oi.toFixed(2)}</div></div>
     <div class="st"><div class="l">Puts open</div><div class="v mono">${kfmt(n.put_oi)}</div></div>
@@ -111,9 +144,10 @@ function statHTML(n){
 }
 function ladderHTML(n){
   const pw=n.put_wall&&n.put_wall.strike, cw=n.call_wall&&n.call_wall.strike;
-  const spot=n.spot;
+  const spot=n.spot, em=n.exp_move;
   if(pw==null&&cw==null) return "";
-  const pts=[pw,cw,spot].filter(v=>v!=null);
+  const emLo=em&&spot?spot*(1-em.pct/100):null, emHi=em&&spot?spot*(1+em.pct/100):null;
+  const pts=[pw,cw,spot,emLo,emHi].filter(v=>v!=null);
   let lo=Math.min(...pts), hi=Math.max(...pts);
   const pad=(hi-lo)*0.07||hi*0.02; lo-=pad; hi+=pad;
   const X=v=>((v-lo)/(hi-lo)*100).toFixed(1);
@@ -121,13 +155,14 @@ function ladderHTML(n){
   const pShare=tot?(n.put_oi/tot*100):null;
   return `<div class="ladder">
     <div class="trk">
+      ${emLo!=null?`<div class="band" style="left:${X(emLo)}%;width:${(X(emHi)-X(emLo)).toFixed(1)}%" title="the expected move, ±${em.pct.toFixed(1)}%"></div>`:""}
       ${pw!=null?`<span class="wall p" style="left:${X(pw)}%" title="put wall ${strike(pw)} · ${kfmt(n.put_wall.oi)} oi"></span>`:""}
       ${cw!=null?`<span class="wall c" style="left:${X(cw)}%" title="call wall ${strike(cw)} · ${kfmt(n.call_wall.oi)} oi"></span>`:""}
       ${spot!=null?`<span class="spot" style="left:${X(spot)}%" title="spot ${strike(spot)}"></span>`:""}
     </div>
     <div class="lbls mono">
       <span class="pw">${pw!=null?"put wall "+strike(pw)+" · "+kfmt(n.put_wall.oi)+" oi":""}</span>
-      <span>${spot!=null?"spot "+strike(spot):""}</span>
+      <span>${spot!=null?"spot "+strike(spot)+(em?" · expected ±"+em.pct.toFixed(1)+"%":""):""}</span>
       <span class="cw">${cw!=null?"call wall "+strike(cw)+" · "+kfmt(n.call_wall.oi)+" oi":""}</span>
     </div>
     ${pShare!=null?`<div class="oisplit">
@@ -139,12 +174,15 @@ function ladderHTML(n){
 }
 function rowsHTML(rows,kind,vs){
   if(!rows.length) return "";
-  let h=`<div class="sec"><div class="t">${kind==="u"?"Biggest positions":"OI builds vs "+vs}</div><table class="rows">`;
+  const title=kind==="u"?"Biggest positions":kind==="x"?"Unusual strikes (volume at least 2× open interest)":"OI builds vs "+vs;
+  let h=`<div class="sec"><div class="t">${title}</div><table class="rows">`;
   for(const r of rows){
     h+=`<tr><td class="mono dim">${r.exp.slice(5)}</td>
       <td><span class="cp ${r.cp}">${r.cp}</span></td>
       <td class="mono r"><b>${strike(r.strike)}</b></td>`+
-      (kind==="u"
+      (kind==="x"
+       ?`<td class="mono r">${kfmt(r.vol)} vol</td><td class="mono r dim">${kfmt(r.oi)} oi</td><td class="mono r">${money(r.prem)}</td>`
+       :kind==="u"
        ?`<td class="mono r">${kfmt(r.oi)} oi</td><td></td><td></td>`
        :`<td class="mono r pos">+${kfmt(r.d_oi)} oi</td><td class="mono r dim">now ${kfmt(r.oi)}</td><td></td>`)
       +`</tr>`;
@@ -155,6 +193,8 @@ async function load(){
   const r=await fetch("/api/flow"); const d=await r.json();
   document.getElementById("asof").textContent="as of "+d.ts;
   WIN=d.window_days||WIN; document.getElementById("win").textContent=WIN;
+  BROKER=d.broker||null;
+  if(BROKER) document.getElementById("src").textContent=`Names your broker (${BROKER}) answers are read from its own option chain through your connection: prices, volume and implied volatility, so the expected move, the skew and the unusual strikes show on those cards. `;
   // which names these are, from the desk rather than from a fixed line on the page: the
   // reader may keep them on Desk · Book, on Watch · US, or in a file brought in on Settings
   if(d.scope) document.getElementById("scope").textContent="The names are the ones on this desk: "+d.scope;
@@ -173,8 +213,10 @@ async function load(){
         ${n.held?'<span class="hd">HELD</span>':`<button class="rm" data-c="${n.symbol}" title="Take ${n.symbol} off Watch · US and this tape">✕</button>`}
         ${n.spot==null?"":`<span class="px mono">${n.spot.toLocaleString("en-US",{maximumFractionDigits:2})}</span>`}
         <span class="right2 mono">${n.builds_vs?"vs "+n.builds_vs:"first snapshot"}</span></div>
+      <div class="feed mono">${feedLine(n)}</div>
       ${statHTML(n)}
       ${ladderHTML(n)}
+      ${rowsHTML(n.unusual||[],"x")}
       ${rowsHTML(n.biggest||[],"u")}
       ${n.builds_vs?rowsHTML(n.builds,"b",n.builds_vs):'<div class="sec"><div class="empty">First snapshot today; OI builds appear from tomorrow.</div></div>'}
     </div>`;

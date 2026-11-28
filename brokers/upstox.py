@@ -11,7 +11,7 @@ import os
 
 import requests
 
-from brokers import BrokerError, derive, instruments, num, pace, quote_result, quote_row, quotes_off
+from brokers import BrokerError, derive, instruments, num, pace, quote_result, quote_row, quotes_off, tape_names
 
 META = {
     "label": "Upstox",
@@ -147,3 +147,80 @@ def quote(client, code, exch="NSE"):
     return quote_result(client, quote_row(code, exch, ltp, (ltp - chg) if (ltp and chg is not None) else None,
                                           o.get("open"), o.get("high"), o.get("low"),
                                           q.get("depth"), q.get("volume")))
+
+
+# ---- the options tape on Desk · Home ---------------------------------------------
+# The tape list keeps ICICI-style codes (data/fno_watchlist.json); Upstox names an index by
+# its own key. A stock option is asked by the stock's ISIN, as quote() does.
+INDEX_KEYS = {
+    "NIFTY": "NSE_INDEX|Nifty 50", "NIFTY50": "NSE_INDEX|Nifty 50",
+    "CNXBAN": "NSE_INDEX|Nifty Bank", "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "NIFFIN": "NSE_INDEX|Nifty Fin Service", "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+    "NIFSEL": "NSE_INDEX|NIFTY MID SELECT", "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
+    "BSESEN": "BSE_INDEX|SENSEX", "SENSEX": "BSE_INDEX|SENSEX",
+}
+
+
+def _underlying_key(code):
+    c = str(code or "").upper()
+    if c in INDEX_KEYS:
+        return INDEX_KEYS[c]
+    inst = instruments.lookup(c, "NSE")
+    return f"NSE_EQ|{inst['isin']}" if inst and inst.get("isin") else None
+
+
+def _breeze_rows(side, strike, spot):
+    """One side of an Upstox chain row in the shape fno.analyze reads (the Breeze chain's keys)."""
+    md = (side or {}).get("market_data") or {}
+    oi, prev = num(md.get("oi")), num(md.get("prev_oi"))
+    return {"strike_price": strike, "spot_price": spot, "ltp": md.get("ltp"),
+            "open_interest": oi, "chnge_oi": (oi - prev) if (oi is not None and prev is not None) else None,
+            "volume": md.get("volume"), "iv": ((side or {}).get("option_greeks") or {}).get("iv")}
+
+
+def tape(client):
+    """Put/call, walls, the day's fresh open interest, expected move and skew for each name on
+    the tape list, live through the reader's own Upstox login. GET /v2/option/contract gives the
+    expiries; GET /v2/option/chain returns, per strike, the call and the put with last price,
+    volume, open interest and yesterday's, bid and ask, and the greeks with implied volatility.
+    Upstox serves its data APIs free to its clients. The nearest expiry is read."""
+    from datetime import date
+    from fno import analyze
+    out = []
+    for code, _exch in tape_names():
+        key = _underlying_key(code)
+        if not key:
+            out.append({"code": code, "error": "not an Upstox underlying"})
+            continue
+        try:
+            pace("upstox-chain", 0.25)
+            contracts = _get(client, "/option/contract", instrument_key=key) or []
+            today = date.today().isoformat()
+            expiries = sorted({c.get("expiry") for c in contracts if (c.get("expiry") or "") >= today})
+            if not expiries:
+                out.append({"code": code, "error": "no chain"})
+                continue
+            pace("upstox-chain", 0.25)
+            rows = _get(client, "/option/chain", instrument_key=key, expiry_date=expiries[0]) or []
+        except BrokerError as exc:
+            out.append({"code": code, "error": str(exc)[:120]})
+            continue
+        calls, puts = [], []
+        for r in rows:
+            k, sp = num(r.get("strike_price")), num(r.get("underlying_spot_price"))
+            if k is None:
+                continue
+            calls.append(_breeze_rows(r.get("call_options"), k, sp))
+            puts.append(_breeze_rows(r.get("put_options"), k, sp))
+        if not calls:
+            out.append({"code": code, "error": "no chain"})
+            continue
+        m = analyze(calls, puts)
+        out.append({
+            "code": code, "expiry": expiries[0], "spot": m["spot"],
+            "pcr": m["pcr_oi"], "flow_pcr": m["flow_pcr"],
+            "support": m["support"][0] if m["support"] else None,
+            "resistance": m["resistance"][0] if m["resistance"] else None,
+            "exp_move_pct": m["exp_move_pct"], "skew": m["skew"],
+        })
+    return out

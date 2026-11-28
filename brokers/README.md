@@ -49,6 +49,13 @@ futures_quote(client, code, expiry)-> bid, ask and open interest on one futures 
 sparks(client, futures)  -> {underlying: [closes]} three days of intraday closes per open future
 tape(client)             -> [{"code","expiry","spot","pcr","flow_pcr","support","resistance",
                             "exp_move_pct","skew"}] the index options tape on Desk · Home
+                            (ICICI Direct, Upstox); the names come from brokers.tape_names()
+option_chain(client, sym, window_days) -> a US broker's chain for Flow: {"spot", "contracts":
+                            [option_contract(...)], "feed": "live" | "delayed" | "indicative"} or
+                            None; build each row with brokers.option_contract(), leave a field the
+                            broker lacks as None (open interest is then filled from the public
+                            record), and raise BrokerError on trouble: Flow falls back by itself
+                            (Tradier, Alpaca)
 stream(client, load_names, sink, is_open) -> start live ticks for Watch · Home; sink(code, quote)
 stream_healthy()         -> True while ticks arrive
 resolve(code)            -> {"symbol", "exch", "name", "ysym", "meta"} for a broker code whose

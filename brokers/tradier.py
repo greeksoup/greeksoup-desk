@@ -5,7 +5,7 @@ price, so the desk marks them from Yahoo. Source: docs.tradier.com."""
 
 import requests
 
-from brokers import BrokerError, derive, last4, num, pace, quote_result, quote_row, quotes_off
+from brokers import BrokerError, derive, last4, num, option_contract, pace, quote_result, quote_row, quotes_off
 
 META = {
     "label": "Tradier",
@@ -117,3 +117,42 @@ def quote(client, code, exch=None):
     book = {"buy": [{"price": q.get("bid"), "quantity": q.get("bidsize")}], "sell": [{"price": q.get("ask"), "quantity": q.get("asksize")}]}
     return quote_result(client, quote_row(code, exch or "US", q.get("last"), q.get("prevclose"),
                                           q.get("open"), q.get("high"), q.get("low"), book, q.get("volume")))
+
+
+# ---- option chains for Flow ------------------------------------------------------
+CHAIN_EXPIRIES = 8      # the nearest eight expiries in the window: enough for walls, the move and the skew
+
+
+def option_chain(client, sym, window_days=90):
+    """The full chain on one US name through the reader's own Tradier token, for Flow.
+    GET /v1/markets/options/expirations lists the expiries; GET /v1/markets/options/chains
+    with greeks=true returns, per contract, bid, ask, last, volume and open interest, with
+    implied volatility and the greeks "powered by ORATS". Real-time on a live account,
+    15 minutes delayed in the sandbox. Tradier's FAQ: "Unless you are a Tradier Partner,
+    Tradier APIs are intended for personal use only", which is what this is: the reader's
+    own token, on the reader's own computer. Market data allows 120 requests a minute, so
+    calls are paced at half a second. Returns None when Tradier lists no options."""
+    from datetime import date, timedelta
+    s = str(sym).upper().replace(".", "/")      # BRK.B is BRK/B at Tradier
+    pace("tradier-chain", 0.5)
+    exp = _get(client, "/v1/markets/options/expirations", symbol=s)
+    dates = _as_list(((exp or {}).get("expirations") or {}).get("date"))
+    today, horizon = date.today().isoformat(), (date.today() + timedelta(days=window_days)).isoformat()
+    dates = [d for d in dates if today < str(d) <= horizon][:CHAIN_EXPIRIES]
+    if not dates:
+        return None
+    out, spot = [], None
+    for d in dates:
+        pace("tradier-chain", 0.5)
+        j = _get(client, "/v1/markets/options/chains", symbol=s, expiration=d, greeks="true")
+        for o in _as_list(((j or {}).get("options") or {}).get("option")):
+            if (o.get("root_symbol") or s) != s:
+                continue                         # adjusted roots after a corporate action
+            g = o.get("greeks") or {}
+            out.append(option_contract(
+                o.get("expiration_date") or d, "C" if o.get("option_type") == "call" else "P",
+                o.get("strike"), bid=o.get("bid"), ask=o.get("ask"), last=o.get("last"),
+                vol=o.get("volume"), oi=o.get("open_interest"),
+                iv=g.get("mid_iv") or g.get("smv_vol"), delta=g.get("delta")))
+    sb = "sandbox" in client["base"]
+    return {"spot": spot, "contracts": [c for c in out if c], "feed": "delayed" if sb else "live"}

@@ -17,6 +17,7 @@ optional (README.md lists each one's shape; the desk shows what a file has):
   login_url, exchange_token           daily-login brokers
   futures, quote, history, intraday,  what the broker's feed serves beyond holdings
   futures_quote, sparks, tape, stream, stream_healthy
+  option_chain                        a US name's option chain for Flow (option_contract rows)
   resolve, search                     a symbol master, when broker codes differ from
                                       exchange symbols
   extra_accounts, commodities_local   several accounts; local commodity reads
@@ -263,6 +264,50 @@ def pace(key, gap):
         if wait > 0:
             time.sleep(wait)
         _paced[key] = time.time()
+
+
+def option_contract(exp, cp, strike, bid=None, ask=None, last=None, vol=None, oi=None, iv=None, delta=None):
+    """One option contract in the shape Flow reads, whatever the broker called the fields:
+    exp "YYYY-MM-DD", cp "C" or "P", strike in the share's currency, prices per share,
+    vol and oi in contracts, iv as a fraction (0.32 for 32%). A field the broker does not
+    give stays None; open interest is then filled from the public record, and anything
+    that needs prices is left off the page. Returns None for a row that cannot be placed."""
+    k = num(strike)
+    cp = str(cp or "").upper()[:1]
+    exp = str(exp or "")[:10]
+    if k is None or cp not in ("C", "P") or len(exp) != 10:
+        return None
+
+    def _int(v):
+        f = num(v)
+        return int(f) if f is not None else None
+
+    def _px(v):
+        f = num(v)
+        return f if f and f > 0 else None
+
+    ivf = num(iv)
+    if ivf is not None and ivf > 3:          # a broker that sends 32 for 32%
+        ivf = ivf / 100
+    return {"exp": exp, "cp": cp, "strike": k, "bid": _px(bid), "ask": _px(ask), "last": _px(last),
+            "vol": _int(vol), "oi": _int(oi), "iv": ivf if ivf and ivf > 0 else None, "delta": num(delta)}
+
+
+def tape_names():
+    """The index and stock options the reader keeps for the tape on Desk · Home: [(code, exch)],
+    ICICI-style codes (NIFTY, CNXBAN), from the reader's own list with the starters as default."""
+    try:
+        import lists as desk_lists
+        rows = desk_lists.effective("fno")
+    except Exception:  # noqa: BLE001
+        try:
+            import json as _json
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(here, "data", "fno_watchlist.json")) as fh:
+                rows = _json.load(fh).get("names", [])
+        except (OSError, ValueError):
+            return []
+    return [(r.get("stock_code"), r.get("exchange_code") or "NFO") for r in rows if r.get("stock_code")]
 
 
 def num(v):
