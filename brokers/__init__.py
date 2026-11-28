@@ -310,6 +310,38 @@ def tape_names():
     return [(r.get("stock_code"), r.get("exchange_code") or "NFO") for r in rows if r.get("stock_code")]
 
 
+# ICICI's index codes on the tape list, and the name the exchange trades the options under.
+FNO_ALIAS = {"NIFTY50": "NIFTY", "CNXBAN": "BANKNIFTY", "NIFFIN": "FINNIFTY",
+             "NIFSEL": "MIDCPNIFTY", "BSESEN": "SENSEX"}
+
+
+def fno_name(code):
+    """A tape-list code (NIFTY, CNXBAN, RELIANCE) -> the exchange's options name (NIFTY, BANKNIFTY, RELIANCE)."""
+    c = str(code or "").upper()
+    return FNO_ALIAS.get(c, c)
+
+
+def chain_side(strike, spot, ltp=None, oi=None, prev_oi=None, vol=None, iv=None):
+    """One side of one strike in the shape fno.analyze reads (the Breeze chain's keys)."""
+    oi, prev_oi = num(oi), num(prev_oi)
+    return {"strike_price": strike, "spot_price": spot, "ltp": num(ltp), "open_interest": oi,
+            "chnge_oi": (oi - prev_oi) if (oi is not None and prev_oi is not None) else None,
+            "volume": num(vol), "iv": num(iv)}
+
+
+def tape_summary(code, expiry, calls, puts):
+    """The Desk · Home tape row for one name from its chain sides, or an error row."""
+    from fno import analyze
+    if not calls:
+        return {"code": code, "error": "no chain"}
+    m = analyze(calls, puts)
+    return {"code": code, "expiry": expiry, "spot": m["spot"],
+            "pcr": m["pcr_oi"], "flow_pcr": m["flow_pcr"],
+            "support": m["support"][0] if m["support"] else None,
+            "resistance": m["resistance"][0] if m["resistance"] else None,
+            "exp_move_pct": m["exp_move_pct"], "skew": m["skew"]}
+
+
 def num(v):
     try:
         return float(v) if v not in (None, "") else None

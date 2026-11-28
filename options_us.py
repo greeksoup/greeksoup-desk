@@ -20,11 +20,14 @@ an error page, the network) stop the sweep and pause the reader for six hours,
 so a closed door is never hammered. Describe-only: no thesis call.
 
 A US broker that serves option chains (brokers/<file>.option_chain: Tradier,
-Alpaca) is read first, through the reader's own connection on this computer:
+Alpaca, tastytrade) is read first, through the reader's own connection on this computer:
 prices, volume and implied volatility come back, and with them the expected
 move, the skew, put/call by volume and the unusual strikes. Open interest the
 broker does not carry is taken from the public record. A name the broker
-cannot answer falls back to the public record alone.
+cannot answer falls back to the public record alone. Where the broker prices
+only part of the chain (tastytrade, the strikes nearest the money), the rest
+joins from the public record with open interest alone, and implied volatility
+the broker does not send is worked out from the price.
 """
 
 import json
@@ -268,13 +271,66 @@ def _pause():
 
 
 def merge_oi(contracts, record):
-    """Fill open interest the broker did not carry from the public record's contracts."""
+    """Fill open interest the broker did not carry from the public record's contracts. Contracts
+    the broker did not price (tastytrade prices only the strikes nearest the money) join from the
+    record with their open interest alone, so the put/call totals and walls cover the whole chain."""
     if not record or record == REFUSED:
         return contracts
     oi = {_key(c): c["oi"] for c in record}
+    seen = set()
     for c in contracts:
+        seen.add(_key(c))
         if c.get("oi") is None:
             c["oi"] = oi.get(_key(c))
+    return contracts + [dict(c) for c in record if _key(c) not in seen]
+
+
+RATE = 0.04     # a round risk-free rate; implied volatility here feeds the skew, a difference
+
+
+def _bs(cp, s, k, t, v):
+    from math import erf, exp, log, sqrt
+    n = lambda x: 0.5 * (1 + erf(x / sqrt(2)))     # noqa: E731
+    d1 = (log(s / k) + (RATE + v * v / 2) * t) / (v * sqrt(t))
+    d2 = d1 - v * sqrt(t)
+    if cp == "C":
+        return s * n(d1) - k * exp(-RATE * t) * n(d2)
+    return k * exp(-RATE * t) * n(-d2) - s * n(-d1)
+
+
+def implied_vol(cp, price, spot, strike, days):
+    """Black-Scholes implied volatility from an option's price, by halving the range; None when
+    the price sits outside what any volatility gives (below intrinsic, or no time left)."""
+    from math import exp
+    if not (price and spot and strike and days and days > 0):
+        return None
+    t = days / 365.0
+    intrinsic = max(0.0, spot - strike * exp(-RATE * t)) if cp == "C" else max(0.0, strike * exp(-RATE * t) - spot)
+    if price <= intrinsic or price >= (spot if cp == "C" else strike):
+        return None
+    lo, hi = 0.005, 5.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if _bs(cp, spot, strike, t, mid) > price:
+            hi = mid
+        else:
+            lo = mid
+    v = (lo + hi) / 2
+    return v if 0.01 < v < 4.9 else None
+
+
+def fill_iv(contracts, spot):
+    """Work implied volatility out from the mid price where the broker sent prices without it."""
+    if not spot:
+        return contracts
+    today = datetime.now().date()
+    for c in contracts:
+        if c.get("iv") is None and (c.get("bid") or c.get("last")):
+            try:
+                days = (datetime.strptime(c["exp"], "%Y-%m-%d").date() - today).days
+            except (KeyError, ValueError):
+                continue
+            c["iv"] = implied_vol(c["cp"], _mid(c), spot, c["strike"], days)
     return contracts
 
 
@@ -347,6 +403,8 @@ def build(symbols, held, spot=None, broker=None):
                 px = spot(sym)
             except Exception:  # noqa: BLE001
                 px = None
+        if feed:
+            fill_iv(chain, px)
         m = analyze(sym, chain, prev_date, prev_oi, px)
         m["held"] = sym in held
         m["source"] = "broker" if feed else "record"

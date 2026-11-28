@@ -182,3 +182,165 @@ def test_flow_falls_back_to_the_record_when_the_broker_fails(monkeypatch, tmp_pa
     assert len(calls) == 3                                   # three failures in a row: stop asking it this sweep
     assert len(out["names"]) == 5 and all(n["source"] == "record" for n in out["names"])
     assert all(n["exp_move"] is None and n["unusual"] == [] for n in out["names"])
+
+
+# ---- 2026-11-29.153: tastytrade (Flow), Dhan and Angel One (the India tape) --------------------
+
+from brokers import angel_one, dhan, instruments, tastytrade  # noqa: E402
+
+
+def test_parse_options_reads_the_nse_list():
+    ms = 1798568999000                        # 2026-12-29 23:59:59 India time, as Upstox's list writes it
+    rows = [{"segment": "NSE_FO", "instrument_type": "CE", "underlying_symbol": "NIFTY", "expiry": ms,
+             "strike_price": 27000.0, "exchange_token": "50978"},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_symbol": "NIFTY", "expiry": ms,
+             "strike_price": 0, "exchange_token": "1"},
+            {"segment": "NSE_EQ", "trading_symbol": "SBIN", "exchange_token": "3045"}]
+    assert instruments.parse_options(rows) == {"NIFTY": [["50978", "2026-12-29", "C", 27000.0]]}
+
+
+def test_implied_vol_returns_the_volatility_a_price_was_made_with():
+    price = options_us._bs("P", 100.0, 95.0, 30 / 365, 0.36)
+    assert options_us.implied_vol("P", price, 100.0, 95.0, 30) == pytest.approx(0.36, abs=1e-4)
+    assert options_us.implied_vol("C", 0.5, 100.0, 90.0, 30) is None        # below what it is worth now
+
+
+def _dhan_side(ltp, oi, prev, iv):
+    return {"last_price": ltp, "oi": oi, "previous_oi": prev, "volume": 10, "implied_volatility": iv}
+
+
+def test_dhan_tape_reads_expiries_then_the_chain(monkeypatch):
+    monkeypatch.setattr(dhan, "tape_names", lambda: [("NIFTY", "NFO"), ("CNXBAN", "NFO")])
+    sent = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent.append((url.rsplit("/v2", 1)[1], json))
+        if url.endswith("/expirylist"):
+            return Answer(200, {"data": ["2001-01-01", D2, D1], "status": "success"})
+        return Answer(200, {"data": {"last_price": 25812.4, "oc": {
+            "25800.000000": {"ce": _dhan_side(140.2, 6234500, 5987000, 13.7), "pe": _dhan_side(124.8, 5876250, 5612000, 13.9)},
+            "26500.000000": {"ce": _dhan_side(20.0, 9000000, 8000000, 12.0), "pe": _dhan_side(700.0, 100, 100, 15.0)},
+            "25000.000000": {"ce": _dhan_side(820.0, 100, 100, 16.0), "pe": _dhan_side(25.0, 8000000, 7000000, 17.0)},
+        }}, "status": "success"})
+
+    monkeypatch.setattr(dhan.requests, "post", fake_post)
+    rows = dhan.tape({"headers": {}})
+    assert sent[0] == ("/optionchain/expirylist", {"UnderlyingScrip": 13, "UnderlyingSeg": "IDX_I"})
+    assert sent[1] == ("/optionchain", {"UnderlyingScrip": 13, "UnderlyingSeg": "IDX_I", "Expiry": D1})
+    assert sent[2][1]["UnderlyingScrip"] == 25                               # CNXBAN is Bank Nifty
+    n = rows[0]
+    assert n["code"] == "NIFTY" and n["expiry"] == D1 and n["spot"] == 25812.4
+    assert n["resistance"] == 26500 and n["support"] == 25000
+    assert n["exp_move_pct"] == pytest.approx((140.2 + 124.8) / 25812.4 * 100, rel=1e-3)
+
+
+def test_dhan_tape_without_the_data_plan_says_so_on_every_row(monkeypatch):
+    monkeypatch.setattr(dhan, "tape_names", lambda: [("NIFTY", "NFO"), ("CNXBAN", "NFO")])
+    monkeypatch.setattr(dhan.requests, "post", lambda *a, **k: Answer(400, {"errorCode": "DH-902"}))
+    rows = dhan.tape({"headers": {}})
+    assert [r["code"] for r in rows] == ["NIFTY", "CNXBAN"]
+    assert all("Data API plan" in r["error"] for r in rows)
+
+
+def test_angel_tape_prices_the_strikes_around_the_money(monkeypatch):
+    monkeypatch.setattr(angel_one, "tape_names", lambda: [("NIFTY", "NFO"), ("NOPE", "NFO")])
+    listed = []
+    for i, k in enumerate(range(24000, 26050, 50)):              # 41 strikes, 82 contracts
+        listed += [{"token": f"C{k}", "exp": D1, "cp": "C", "strike": float(k)},
+                   {"token": f"P{k}", "exp": D1, "cp": "P", "strike": float(k)}]
+    listed.append({"token": "FAR", "exp": D2, "cp": "C", "strike": 25000.0})
+    monkeypatch.setattr(angel_one.instruments, "options", lambda name: listed if name == "NIFTY" else [])
+    calls = []
+
+    def fake_call(method, path, headers, payload=None):
+        calls.append((path, payload))
+        if path.endswith("/optionGreek"):
+            return [{"strikePrice": f"{k}.000000", "optionType": "CE", "delta": str(max(0.01, min(0.99, 0.5 - (k - 25000) / 2000))),
+                     "impliedVolatility": "16.33", "tradeVolume": "24048.00"} for k in range(24000, 26050, 50)]
+        toks = payload["exchangeTokens"]["NFO"]
+        fetched = []
+        for t in toks:
+            k = float(t[1:])
+            call = t[0] == "C"
+            ltp = max(5.0, (25000 - k) + 100) if call else max(5.0, (k - 25000) + 90)
+            oi = 900000 if (call and k == 25500) else 800000 if (not call and k == 24500) else 1000
+            fetched.append({"symbolToken": t, "ltp": ltp, "opnInterest": oi, "tradeVolume": 50})
+        return {"fetched": fetched, "unfetched": []}
+
+    monkeypatch.setattr(angel_one, "_call", fake_call)
+    rows = angel_one.tape({"headers": {}})
+    greek = calls[0]
+    assert greek[0].endswith("/marketData/v1/optionGreek")
+    assert greek[1]["name"] == "NIFTY" and len(greek[1]["expirydate"]) == 9 and greek[1]["expirydate"].isupper()
+    quoted = [t for p, body in calls[1:] for t in body["exchangeTokens"]["NFO"]]
+    assert len(calls) == 3 and len(quoted) == 82 and "FAR" not in quoted   # fifty a call, nearest expiry only
+    n = rows[0]
+    assert n["code"] == "NIFTY" and n["expiry"] == D1
+    assert n["spot"] == pytest.approx(25000 + 100 - 90)                      # put-call parity at the 25000 strike
+    assert n["resistance"] == 25500 and n["support"] == 24500
+    assert n["flow_pcr"] is None                                             # SmartAPI gives no previous OI
+    assert rows[1] == {"code": "NOPE", "error": "no NSE options for this name"}
+
+
+def _occ_sym(exp, cp, strike):
+    return "AAPL  " + exp[2:4] + exp[5:7] + exp[8:10] + cp + f"{int(strike * 1000):08d}"
+
+
+def test_tastytrade_chain_prices_the_strikes_nearest_the_money(monkeypatch):
+    syms = [_occ_sym(e, cp, k) for e in (D1, D2, FAR) for cp in "CP" for k in (100, 150, 200, 205, 250)]
+    sent = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        sent.append((url.split(".com", 1)[1], params))
+        if "/option-chains/" in url:
+            return Answer(200, {"data": {"items": [
+                {"root-symbol": "AAPL", "underlying-symbol": "AAPL", "symbols": syms},
+                {"root-symbol": "AAPL1", "underlying-symbol": "AAPL", "symbols": ["AAPL1 " + syms[0][6:]]}]}})
+        if params.get("equity"):
+            return Answer(200, {"data": {"items": [{"symbol": "AAPL", "last": "200.0"}]}})
+        asked = params["equity-option"].split(",")
+        return Answer(200, {"data": {"items": [
+            {"symbol": s.replace("AAPL  ", "AAPL "), "bid": "3.40", "ask": "3.50", "last": "3.45", "volume": "1105.0"}
+            for s in asked]}})
+
+    monkeypatch.setattr(tastytrade.requests, "get", fake_get)
+    monkeypatch.setattr(tastytrade, "_access", lambda client: "pass")
+    got = tastytrade.option_chain({"cfg": {}}, "aapl")
+    assert sent[0][0] == "/option-chains/AAPL/compact"
+    asked = sent[2][1]["equity-option"].split(",")
+    assert len(asked) == 16                                  # 150 to 250 (within 25% of 200), two expiries, C and P
+    assert not any(s[6:12] == FAR[2:4] + FAR[5:7] + FAR[8:10] for s in asked)
+    assert got["spot"] == 200.0 and got["feed"] == "live" and len(got["contracts"]) == 16
+    c = got["contracts"][0]
+    assert c["bid"] == 3.4 and c["vol"] == 1105 and c["oi"] is None and c["iv"] is None
+
+
+def test_tastytrade_chain_none_without_options_and_error_unfunded(monkeypatch):
+    monkeypatch.setattr(tastytrade, "_access", lambda client: "pass")
+    monkeypatch.setattr(tastytrade.requests, "get", lambda url, **k: Answer(404, {}))
+    assert tastytrade.option_chain({"cfg": {}}, "XYZ") is None
+
+    def unfunded(url, params=None, **k):
+        if "/option-chains/" in url:
+            return Answer(200, {"data": {"items": [{"root-symbol": "AAPL", "symbols": [_occ_sym(D1, "C", 200)]}]}})
+        return Answer(403, {"error": {"message": "User not permitted access"}})
+
+    monkeypatch.setattr(tastytrade.requests, "get", unfunded)
+    with pytest.raises(brokers.BrokerError, match="funded"):
+        tastytrade.option_chain({"cfg": {}}, "AAPL")
+
+
+def test_flow_with_a_partial_chain_takes_the_rest_from_the_record_and_works_out_iv(monkeypatch, tmp_path):
+    monkeypatch.setattr(options_us, "SNAP_DIR", str(tmp_path))
+    monkeypatch.setattr(options_us, "PAUSE_FILE", str(tmp_path / "_paused_until"))
+    days = (date.fromisoformat(D2) - date.today()).days
+    priced = []
+    for k, cp, v in ((90, "P", 0.40), (95, "P", 0.36), (100, "P", 0.30), (100, "C", 0.30), (105, "C", 0.24), (110, "C", 0.22)):
+        px = options_us._bs(cp, 100.0, k, days / 365, v)
+        priced.append(brokers.option_contract(D2, cp, k, bid=px - 0.001, ask=px + 0.001, last=px, vol=10))
+    record = [{"exp": D2, "cp": "C", "strike": 300.0, "oi": 7000}, {"exp": D2, "cp": "P", "strike": 95.0, "oi": 500}]
+    monkeypatch.setattr(options_us, "fetch_chain", lambda s: record)
+    broker = {"label": "tastytrade", "chain": lambda s: {"spot": 100.0, "contracts": [dict(c) for c in priced], "feed": "live"}}
+    n = options_us.build(["AAPL"], set(), broker=broker)["names"][0]
+    assert n["call_oi"] == 7000 and n["put_oi"] == 500                      # the far call joins from the record
+    assert n["skew"]["pts"] == pytest.approx(12.0, abs=0.2)                  # 36% less 24%, worked out from prices

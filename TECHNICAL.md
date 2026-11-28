@@ -28,7 +28,7 @@ The desk is built to fetch whatever it can from the free record before it asks f
 | Watch · US, Global | Yahoo quotes, any Yahoo symbol from any exchange (`TALABAT.AE`, `0700.HK`, `ASML.AS`) | Nothing |
 | Ticker page (`/t?symbol=X`) | Chart, quote, profile, ratios, targets, analyst counts, street estimates and news from Yahoo when it is not rate-limiting, insider table from EDGAR | Shikshan Nivesh Data: six years of statements, ratio history, segments, peers, the yearly dividend record, the DCF seeds. (Without it, the free record gives four years of statements and the dividend payments.) |
 | Funds | 13F and 13D/G straight from EDGAR | Nothing |
-| Flow | The official public record of US listed options open interest; your broker's option chain first when it serves one (Tradier, Alpaca) | Nothing (a broker adds prices, volume and implied volatility) |
+| Flow | The official public record of US listed options open interest; your broker's option chain first when it serves one (Tradier, Alpaca, tastytrade) | Nothing (a broker adds prices, volume and implied volatility) |
 | Short | FINRA's free files | Nothing |
 | Capitol | House disclosures read from the Clerk's public PDFs (the Senate site blocks scripts) | Nothing |
 | Macro | FRED, free, plus the home market file's own cards | Nothing |

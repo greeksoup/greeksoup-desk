@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(os.path.dirname(HERE), "cache")
 SOURCE = "https://assets.upstox.com/market-quote/instruments/exchange/{exch}.json.gz"
 SEGMENT = {"NSE": "NSE_EQ", "BSE": "BSE_EQ"}
+OPTIONS = "NSE_FO"     # the NSE list also carries every listed index and stock option
 MAX_AGE = 20 * 3600
 
 _maps = {}          # exch -> {"at": fetched, "rows": {SYMBOL: [isin, token, name]}}
@@ -49,10 +50,34 @@ def parse(rows, exch):
     return out
 
 
+def parse_options(rows):
+    """The published NSE list -> {UNDERLYING: [[token, "YYYY-MM-DD", "C"|"P", strike], ...]} for
+    every index and stock option. The token is the exchange's number for the contract: checked
+    2026-11-29, all 35,388 NSE options in this list carry the same number in Angel One's own
+    instrument file. Expiry comes as milliseconds at 23:59:59 India time on the expiry day."""
+    from datetime import datetime, timedelta, timezone
+    ist = timezone(timedelta(hours=5, minutes=30))
+    out = {}
+    for r in rows or []:
+        if r.get("segment") != OPTIONS or r.get("instrument_type") not in ("CE", "PE"):
+            continue
+        und = str(r.get("underlying_symbol") or r.get("name") or "").upper()
+        try:
+            exp = datetime.fromtimestamp(int(r["expiry"]) / 1000, ist).strftime("%Y-%m-%d")
+            strike = float(r["strike_price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if und and r.get("exchange_token"):
+            out.setdefault(und, []).append([str(r["exchange_token"]), exp, r["instrument_type"][0], strike])
+    return out
+
+
 def _fetch(exch):
-    r = requests.get(SOURCE.format(exch=exch), timeout=60)
+    src = "NSE" if exch == OPTIONS else exch
+    r = requests.get(SOURCE.format(exch=src), timeout=60)
     r.raise_for_status()
-    return parse(json.loads(gzip.decompress(r.content)), exch)
+    rows = json.loads(gzip.decompress(r.content))
+    return parse_options(rows) if exch == OPTIONS else parse(rows, exch)
 
 
 def _load(exch):
@@ -74,7 +99,7 @@ def _load(exch):
     except Exception:  # noqa: BLE001 - a missed day keeps yesterday's list
         rows = None
     if rows:
-        fresh = {"at": now, "source": SOURCE.format(exch=exch), "rows": rows}
+        fresh = {"at": now, "source": SOURCE.format(exch="NSE" if exch == OPTIONS else exch), "rows": rows}
         _maps[exch] = fresh
         try:
             os.makedirs(CACHE, exist_ok=True)
@@ -101,3 +126,12 @@ def lookup(symbol, exch="NSE"):
     if not hit:
         return None
     return {"symbol": str(symbol).upper(), "exch": exch, "isin": hit[0], "token": hit[1], "name": hit[2]}
+
+
+def options(underlying):
+    """Every listed NSE option on an underlying (NIFTY, BANKNIFTY, RELIANCE):
+    [{"token", "exp", "cp", "strike"}], empty when the list does not carry it."""
+    with _lock:
+        rows = _load(OPTIONS)
+    return [{"token": t, "exp": e, "cp": c, "strike": k}
+            for t, e, c, k in rows.get(str(underlying or "").upper(), [])]

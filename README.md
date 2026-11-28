@@ -147,7 +147,7 @@ So a reader in the US picks Alpaca, Charles Schwab, Interactive Brokers, Tradier
 - **Macro**: 22 FRED series in groups, the home market's own cards, and an economic calendar for the US and the home market.
 - **Calendar**: earnings dates, ex-dividend dates and filings for your names on month grids, for the US and the home market.
 - **Funds**: 13F tracker straight from SEC EDGAR, top holdings, quarter-over-quarter changes, share of each company owned, plus the 13D/G activist feed.
-- **Flow**: the options tape on every US name, from the official public record of open interest in US listed options: put/call, open-interest walls, the biggest positions, day-over-day builds. Connect Tradier or Alpaca and Flow reads your broker's own option chain first, which adds the expected move, the skew, put/call by volume and the unusual strikes.
+- **Flow**: the options tape on every US name, from the official public record of open interest in US listed options: put/call, open-interest walls, the biggest positions, day-over-day builds. Connect Tradier, Alpaca or tastytrade and Flow reads your broker's own option chain first, which adds the expected move, the skew, put/call by volume and the unusual strikes.
 - **Short**: FINRA short interest and the daily short-volume ratio, kept apart.
 - **Capitol**: Senate and House trading disclosures on your names, plus members you track.
 - **Chain**: your own value-chain maps, receipt-graded and priced live. Describe an industry, a product or a company and your AI drafts the first map, upstream to downstream, for you to keep, change or drop line by line; the maps live in your research vault.
