@@ -49,7 +49,7 @@ futures_quote(client, code, expiry)-> bid, ask and open interest on one futures 
 sparks(client, futures)  -> {underlying: [closes]} three days of intraday closes per open future
 tape(client)             -> [{"code","expiry","spot","pcr","flow_pcr","support","resistance",
                             "exp_move_pct","skew"}] the index options tape on Desk · Home
-                            (ICICI Direct, Upstox, Dhan, Angel One); the names come from
+                            (ICICI Direct, Upstox, Dhan, Angel One, Zerodha, Groww); the names come from
                             brokers.tape_names(), build each side with brokers.chain_side() and
                             the row with brokers.tape_summary(); NSE option contracts and their
                             exchange numbers come from brokers.instruments.options()

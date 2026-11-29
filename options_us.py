@@ -20,7 +20,7 @@ an error page, the network) stop the sweep and pause the reader for six hours,
 so a closed door is never hammered. Describe-only: no thesis call.
 
 A US broker that serves option chains (brokers/<file>.option_chain: Tradier,
-Alpaca, tastytrade) is read first, through the reader's own connection on this computer:
+Alpaca, tastytrade, Questrade) is read first, through the reader's own connection on this computer:
 prices, volume and implied volatility come back, and with them the expected
 move, the skew, put/call by volume and the unusual strikes. Open interest the
 broker does not carry is taken from the public record. A name the broker

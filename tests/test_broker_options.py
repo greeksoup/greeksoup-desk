@@ -36,6 +36,8 @@ class Answer:
 def no_waiting(monkeypatch):
     for mod in (brokers, tradier, alpaca, upstox):
         monkeypatch.setattr(mod, "pace", lambda key, gap: None)
+    for name in ("tastytrade", "dhan", "angel_one", "questrade", "groww", "zerodha_kite"):
+        monkeypatch.setattr(f"brokers.{name}.pace", lambda key, gap: None)
     monkeypatch.setattr(options_us.time, "sleep", lambda s: None)
 
 
@@ -344,3 +346,125 @@ def test_flow_with_a_partial_chain_takes_the_rest_from_the_record_and_works_out_
     n = options_us.build(["AAPL"], set(), broker=broker)["names"][0]
     assert n["call_oi"] == 7000 and n["put_oi"] == 500                      # the far call joins from the record
     assert n["skew"]["pts"] == pytest.approx(12.0, abs=0.2)                  # 36% less 24%, worked out from prices
+
+
+# ---- 2026-11-29.154: Questrade (Flow), Zerodha and Groww (the India tape) ------------------
+
+from brokers import groww, questrade, zerodha_kite  # noqa: E402
+
+
+def test_questrade_chain_filters_each_expiry_around_the_price(monkeypatch):
+    monkeypatch.setattr(questrade, "_symbol_id", lambda client, code: 27426)
+    t1, t2, tf = (f"{d}T00:00:00.000000-05:00" for d in (D1, D2, FAR))
+
+    def fake_get(client, path):
+        if path.endswith("/options"):
+            return {"optionChain": [{"expiryDate": tf}, {"expiryDate": t2}, {"expiryDate": t1}]}
+        return {"quotes": [{"lastTradePrice": 100.0}]}
+
+    posted = []
+
+    def fake_post(client, path, body):
+        posted.append(body["filters"][0])
+        e = body["filters"][0]["expiryDate"][:10]
+        tag = date.fromisoformat(e).strftime("%d%b%y")
+        return {"optionQuotes": [
+            {"symbol": f"MSFT{tag}C100.00", "bidPrice": 4.9, "askPrice": 4.95, "lastTradePrice": 4.93, "volume": 12,
+             "openInterest": 2292, "volatility": 52.374257, "delta": 0.5, "delay": 0},
+            {"symbol": f"MSFT{tag}P95.50", "bidPrice": 1.0, "askPrice": 1.1, "lastTradePrice": 1.05, "volume": 3,
+             "openInterest": 10, "volatility": 61.0, "delta": -0.3, "delay": 15}]}
+
+    monkeypatch.setattr(questrade, "_get", fake_get)
+    monkeypatch.setattr(questrade, "_post", fake_post)
+    got = questrade.option_chain({}, "MSFT")
+    assert [f["expiryDate"] for f in posted] == [t1, t2]                    # the far expiry is out of the window
+    assert posted[0]["underlyingId"] == 27426 and posted[0]["minstrikePrice"] == 75 and posted[0]["maxstrikePrice"] == 125
+    assert got["spot"] == 100.0 and got["feed"] == "delayed"
+    c = got["contracts"][0]
+    assert c == {"exp": D1, "cp": "C", "strike": 100.0, "bid": 4.9, "ask": 4.95, "last": 4.93,
+                 "vol": 12, "oi": 2292, "iv": pytest.approx(0.52374257), "delta": 0.5}
+    assert got["contracts"][1]["strike"] == 95.5 and got["contracts"][1]["cp"] == "P"
+
+
+def _india_chain_case():
+    """Nifty at 25000: call wall 25500, put wall 24500, 25000 straddle 100 + 90."""
+    rows = {}
+    for k in range(24000, 26050, 50):
+        c_ltp = max(5.0, (25000 - k) + 100)
+        p_ltp = max(5.0, (k - 25000) + 90)
+        c_oi = 900000 if k == 25500 else 1000
+        p_oi = 800000 if k == 24500 else 1000
+        rows[k] = (c_ltp, c_oi, p_ltp, p_oi)
+    return rows
+
+
+def test_groww_tape_reads_the_chain_for_the_nearest_expiry(monkeypatch):
+    monkeypatch.setattr(groww, "tape_names", lambda: [("CNXBAN", "NFO"), ("NOPE", "NFO")])
+    monkeypatch.setattr(groww.instruments, "options", lambda name: [{"exp": D2}, {"exp": D1}, {"exp": "2001-01-01"}]
+                        if name == "BANKNIFTY" else [])
+    asked = []
+
+    def fake_get(client, path):
+        asked.append(path)
+        return {"underlying_ltp": 25010.0, "strikes": {
+            str(k): {"CE": {"ltp": c, "open_interest": co, "volume": 5, "greeks": {"iv": 25.3}},
+                     "PE": {"ltp": p, "open_interest": po, "volume": 9, "greeks": {"iv": 26.0}}}
+            for k, (c, co, p, po) in _india_chain_case().items()}}
+
+    monkeypatch.setattr(groww, "_get", fake_get)
+    rows = groww.tape({"headers": {}})
+    assert asked == [f"/option-chain/exchange/NSE/underlying/BANKNIFTY?expiry_date={D1}"]
+    n = rows[0]
+    assert n["code"] == "CNXBAN" and n["expiry"] == D1 and n["spot"] == 25010.0
+    assert n["resistance"] == 25500 and n["support"] == 24500 and n["flow_pcr"] is None
+    assert rows[1] == {"code": "NOPE", "error": "no NSE options for this name"}
+
+
+def test_zerodha_tape_reads_its_instrument_list_then_quotes(monkeypatch):
+    monkeypatch.setattr(zerodha_kite, "tape_names", lambda: [("NIFTY", "NFO")])
+    lines = ["instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange"]
+    for k in _india_chain_case():
+        for cp in ("CE", "PE"):
+            lines.append(f"1,2,NIFTYX{k}{cp},\"NIFTY\",0,{D1},{k},0.05,65,{cp},NFO-OPT,NFO")
+    lines.append(f"1,2,NIFTYFAR,\"NIFTY\",0,{D2},25000,0.05,65,CE,NFO-OPT,NFO")
+    lines.append(f"1,2,NIFTYFUT,\"NIFTY\",0,{D1},0,0.05,65,FUT,NFO-FUT,NFO")
+    gz = __import__("gzip").compress("\n".join(lines).encode())
+    sent = []
+
+    class Raw(Answer):
+        def __init__(self, content):
+            super().__init__(200, {})
+            self.content = content
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        if url.endswith("/instruments/NFO"):
+            return Raw(gz)
+        keys = [v for _, v in params]
+        sent.append(keys)
+        if keys == ["NSE:NIFTY 50"]:
+            return Answer(200, {"status": "success", "data": {"NSE:NIFTY 50": {"last_price": 25000.0}}})
+        data = {}
+        for key in keys:
+            k = int(key[10:-2])
+            c, co, p, po = _india_chain_case()[k]
+            call = key.endswith("CE")
+            data[key] = {"last_price": c if call else p, "oi": co if call else po, "volume": 7}
+        return Answer(200, {"status": "success", "data": data})
+
+    monkeypatch.setattr(zerodha_kite.requests, "get", fake_get)
+    client = {"headers": {}}
+    rows = zerodha_kite.tape(client)
+    assert sent[0] == ["NSE:NIFTY 50"] and len(sent[1]) == 82 and "NFO:NIFTYFAR" not in sent[1]
+    n = rows[0]
+    assert n["expiry"] == D1 and n["spot"] == 25000.0
+    assert n["resistance"] == 25500 and n["support"] == 24500
+    assert n["exp_move_pct"] == pytest.approx(190 / 25000 * 100, rel=1e-3)
+    assert "nfo" in client                                                   # the list is kept for the day
+
+
+def test_zerodha_tape_on_the_free_plan_says_so(monkeypatch):
+    monkeypatch.setattr(zerodha_kite, "tape_names", lambda: [("NIFTY", "NFO")])
+    monkeypatch.setattr(zerodha_kite, "_nfo_options", lambda client: {"NIFTY": [("NIFTYX", D1, "C", 25000.0)]})
+    monkeypatch.setattr(zerodha_kite.requests, "get",
+                        lambda *a, **k: Answer(403, {"status": "error", "error_type": "PermissionException"}))
+    assert zerodha_kite.tape({"headers": {}}) == [{"code": "NIFTY", "error": "Zerodha's market data needs the paid Kite Connect plan."}]

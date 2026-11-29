@@ -3,14 +3,19 @@ developers.kite.trade (Zerodha charges for a Kite Connect app), and a login
 every trading day: the reader logs in on Zerodha's page, the redirect carries a
 request_token, and the desk exchanges it for the day's access token
 (sha256 of key + request_token + secret). The token dies at 6 AM the next day.
-Reads /user/profile, /portfolio/holdings and /user/margins. Source:
-kite.trade/docs/connect/v3."""
+Reads /user/profile, /portfolio/holdings and /user/margins. On the paid plan,
+the options tape on Desk · Home comes from the NFO instrument list and /quote.
+Source: kite.trade/docs/connect/v3."""
 
+import csv
+import gzip
 import hashlib
+import io
 
 import requests
 
-from brokers import BrokerError, derive, num, pace, quote_result, quote_row, quotes_off, quotes_refused
+from brokers import (BrokerError, chain_side, derive, fno_name, num, pace, quote_result, quote_row, quotes_off,
+                     quotes_refused, tape_names, tape_summary)
 
 META = {
     "label": "Zerodha (Kite Connect)",
@@ -119,3 +124,88 @@ def quote(client, code, exch="NSE"):
     return quote_result(client, quote_row(code, exch, q.get("last_price"), o.get("close"),
                                           o.get("open"), o.get("high"), o.get("low"),
                                           q.get("depth"), q.get("volume")))
+
+
+# Kite names an index by its exchange name; the tape list uses the options name.
+INDEX_QUOTE = {"NIFTY": "NSE:NIFTY 50", "BANKNIFTY": "NSE:NIFTY BANK",
+               "FINNIFTY": "NSE:NIFTY FIN SERVICE", "MIDCPNIFTY": "NSE:NIFTY MID SELECT"}
+
+
+def _nfo_options(client):
+    """{name: [(tradingsymbol, expiry, "C"|"P", strike)]} from GET /instruments/NFO, Kite's
+    gzipped CSV of the day's derivatives, read once a day per session."""
+    from datetime import date
+    day = date.today().isoformat()
+    if client.get("nfo_day") == day:
+        return client["nfo"]
+    pace("kite-quote", 1.05)
+    try:
+        r = requests.get(BASE + "/instruments/NFO", headers=client["headers"], timeout=60)
+    except requests.RequestException as exc:
+        raise BrokerError("Could not reach Zerodha: " + str(exc)[:120]) from exc
+    if r.status_code != 200:
+        raise BrokerError(f"Zerodha answered {r.status_code} for the instrument list.")
+    raw = r.content
+    text = (gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8", "replace")
+    out = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        kind = row.get("instrument_type")
+        if kind in ("CE", "PE") and row.get("expiry"):
+            out.setdefault(str(row.get("name") or "").upper(), []).append(
+                (row["tradingsymbol"], row["expiry"][:10], kind[0], num(row.get("strike"))))
+    client["nfo"], client["nfo_day"] = out, day
+    return out
+
+
+def _quotes(client, keys):
+    """GET /quote for up to 500 instruments. A refusal that is not about the session means the
+    app is on the free Personal plan, which carries no market data."""
+    pace("kite-quote", 1.05)
+    try:
+        r = requests.get(BASE + "/quote", headers=client["headers"], params=[("i", k) for k in keys], timeout=20)
+        j = r.json() if r.content else {}
+    except (requests.RequestException, ValueError) as exc:
+        raise BrokerError("Could not reach Zerodha: " + str(exc)[:120]) from exc
+    if r.status_code == 403 and j.get("error_type") != "TokenException":
+        raise BrokerError("Zerodha's market data needs the paid Kite Connect plan.")
+    if r.status_code != 200 or j.get("status") != "success":
+        raise BrokerError("Zerodha answered: " + str(j.get("message") or r.status_code)[:160])
+    return j.get("data") or {}
+
+
+def tape(client):
+    """Put/call, walls, expected move and skew for each name on the tape list, from Kite's own
+    NFO instrument list and /quote (last price, volume and open interest per contract; the paid
+    plan). The nearest expiry is read: the share or index price first, then up to 249 strikes
+    nearest it in one quote call. Kite gives no previous open interest or implied volatility,
+    so the day's fresh positions stay empty; the skew here is a price ratio and needs neither."""
+    from datetime import date
+    out = []
+    today = date.today().isoformat()
+    for code, _exch in tape_names():
+        name = fno_name(code)
+        try:
+            listed = [o for o in _nfo_options(client).get(name, []) if o[1] >= today and o[3] is not None]
+            if not listed:
+                out.append({"code": code, "error": "no NSE options for this name"})
+                continue
+            exp = min(o[1] for o in listed)
+            listed = [o for o in listed if o[1] == exp]
+            ukey = INDEX_QUOTE.get(name, "NSE:" + name)
+            spot = num((_quotes(client, [ukey]).get(ukey) or {}).get("last_price"))
+            strikes = sorted({o[3] for o in listed})
+            mid = spot if spot else strikes[len(strikes) // 2]
+            keep = set(sorted(strikes, key=lambda k: abs(k - mid))[:249])
+            picked = [o for o in listed if o[3] in keep]
+            got = _quotes(client, ["NFO:" + o[0] for o in picked])
+        except BrokerError as exc:
+            out.append({"code": code, "error": str(exc)[:120]})
+            continue
+        calls, puts = [], []
+        for sym, _e, cp, strike in picked:
+            q = got.get("NFO:" + sym)
+            if q:
+                side = chain_side(strike, spot, q.get("last_price"), q.get("oi"), None, q.get("volume"))
+                (calls if cp == "C" else puts).append(side)
+        out.append(tape_summary(code, exp, calls, puts))
+    return out

@@ -8,15 +8,19 @@ is pasted into Settings.
 Questrade also names the server to talk to in the same answer, which is why
 nothing here hard-codes an address for the reads. Reads /v1/accounts,
 /v1/accounts/{id}/positions and /v1/accounts/{id}/balances. Positions carry the
-price Questrade marks them at. Source: questrade.com/api/documentation.
+price Questrade marks them at. For Flow, the option chain on
+/v1/symbols/{id}/options and Level 1 option quotes with open interest and the
+Greeks on /v1/markets/quotes/options. Source: questrade.com/api/documentation.
 Nothing here places a trade."""
 
+import re
 import time
+from datetime import date, timedelta
 
 import requests
 
 import brokers
-from brokers import BrokerError, derive, last4, num, quote_result, quote_row, quotes_off
+from brokers import BrokerError, derive, last4, num, option_contract, pace, quote_result, quote_row, quotes_off
 
 META = {
     "label": "Questrade",
@@ -173,3 +177,65 @@ def quote(client, code, exch=None):
     book = {"buy": [{"price": q.get("bidPrice"), "quantity": q.get("bidSize")}], "sell": [{"price": q.get("askPrice"), "quantity": q.get("askSize")}]}
     return quote_result(client, quote_row(code, exch or "", q.get("lastTradePrice"), prev, q.get("openPrice"),
                                           q.get("highPrice"), q.get("lowPrice"), book, q.get("volume")))
+
+
+CHAIN_EXPIRIES = 8      # expiries in Flow's window that get quoted
+CHAIN_BAND = 0.25       # strikes within 25% of the share price
+OPTION_SYMBOL = re.compile(r"(\d{1,2})([A-Za-z]{3})(\d{2})([CP])([\d.]+)$")    # MSFT20Jan17C70.00
+
+
+def _post(client, path, body):
+    access = _access(client)
+    try:
+        r = requests.post(client["server"] + path, json=body, timeout=30,
+                          headers={"Authorization": "Bearer " + access, "Accept": "application/json"})
+    except requests.RequestException as exc:
+        raise BrokerError("Could not reach Questrade: " + str(exc)[:120]) from exc
+    if r.status_code in (401, 403):
+        raise BrokerError("Questrade refused that read. Generate a new token on the App Hub and save it here.")
+    if r.status_code != 200:
+        raise BrokerError(f"Questrade answered {r.status_code} for {path}.")
+    return r.json() if r.content else {}
+
+
+def option_chain(client, sym, window_days=90):
+    """The reader's option chain for Flow. GET /v1/symbols/{id}/options gives the expiries; for
+    each of the first eight in the window, POST /v1/markets/quotes/options with a filter on the
+    underlying, the expiry and the strikes within 25% of the share price returns bid, ask, last,
+    volume, open interest, implied volatility (a percent) and delta. Real time needs Questrade's
+    data package; otherwise the quotes come delayed and the "delay" field says so. None when
+    Questrade lists no options for the name."""
+    sid = _symbol_id(client, sym)
+    if not sid:
+        return None
+    pace("questrade-chain", 0.1)
+    d = _get(client, f"v1/symbols/{sid}/options") or {}
+    today = date.today()
+    lo, hi = today.isoformat(), (today + timedelta(days=window_days)).isoformat()
+    exps = sorted({e["expiryDate"] for e in (d.get("optionChain") or d.get("options") or d.get("symbols") or [])
+                   if lo < str(e.get("expiryDate") or "")[:10] <= hi}, key=lambda e: e[:10])[:CHAIN_EXPIRIES]
+    if not exps:
+        return None
+    rows = (_get(client, f"v1/markets/quotes/{sid}") or {}).get("quotes") or [{}]
+    q = rows[0]
+    spot = num(q.get("lastTradePrice")) or num(q.get("bidPrice"))
+    if not spot:
+        return None
+    contracts, delayed = [], False
+    for e in exps:
+        pace("questrade-chain", 0.1)
+        got = _post(client, "v1/markets/quotes/options", {"filters": [{
+            "underlyingId": sid, "expiryDate": e,
+            "minstrikePrice": round(spot * (1 - CHAIN_BAND), 2), "maxstrikePrice": round(spot * (1 + CHAIN_BAND), 2)}]})
+        for o in got.get("optionQuotes") or got.get("quotes") or []:
+            m = OPTION_SYMBOL.search(str(o.get("symbol") or ""))
+            if not m:
+                continue
+            iv = num(o.get("volatility"))
+            c = option_contract(e[:10], m.group(4), m.group(5), bid=o.get("bidPrice"), ask=o.get("askPrice"),
+                                last=o.get("lastTradePrice"), vol=o.get("volume"), oi=o.get("openInterest"),
+                                iv=(iv / 100) if iv else None, delta=o.get("delta"))
+            if c:
+                contracts.append(c)
+                delayed = delayed or bool(num(o.get("delay")))
+    return {"spot": spot, "contracts": contracts, "feed": "delayed" if delayed else "live"} if contracts else None

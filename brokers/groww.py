@@ -6,7 +6,9 @@ gets the day's token itself; an account whose key is the TOTP kind gives the
 authenticator secret instead. A token pasted straight from that page also works
 on its own, and dies at 6 AM. Reads /v1/holdings/user and /v1/margins/detail/user.
 Groww's holdings carry no price and no exchange, so the desk marks every line
-from Yahoo and reads them as NSE names. Source: groww.in/trade-api/docs.
+from Yahoo and reads them as NSE names. The options tape on Desk · Home comes
+from GET /v1/option-chain on the same subscription. Source:
+groww.in/trade-api/docs.
 
 Nothing in this file places a trade."""
 
@@ -16,7 +18,8 @@ import time
 
 import requests
 
-from brokers import BrokerError, derive, instruments, num, pace, quote_result, quote_row, quotes_off, totp_now
+from brokers import (BrokerError, chain_side, derive, fno_name, instruments, num, pace, quote_result, quote_row,
+                     quotes_off, tape_names, tape_summary, totp_now)
 
 META = {
     "label": "Groww",
@@ -146,3 +149,39 @@ def quote(client, code, exch="NSE"):
     return quote_result(client, quote_row(code, exch, ltp, (ltp - chg) if (ltp and chg is not None) else None,
                                           o.get("open"), o.get("high"), o.get("low"),
                                           q.get("depth"), q.get("volume")))
+
+
+def tape(client):
+    """Put/call, walls, expected move and skew for each name on the tape list, from Groww's
+    option chain (GET /v1/option-chain/exchange/NSE/underlying/{name}?expiry_date=): per strike,
+    the call and the put with last price, open interest, volume and implied volatility (a
+    percent). It carries no previous open interest, so the day's fresh positions stay empty.
+    Groww lists no expiries, so the nearest one comes from the public NSE instrument list."""
+    from datetime import date
+    out = []
+    today = date.today().isoformat()
+    for code, _exch in tape_names():
+        name = fno_name(code)
+        exps = sorted({o["exp"] for o in instruments.options(name) if o["exp"] >= today})
+        if not exps:
+            out.append({"code": code, "error": "no NSE options for this name"})
+            continue
+        try:
+            pace("groww-quote", 0.12)
+            p = _get(client, f"/option-chain/exchange/NSE/underlying/{name}?expiry_date={exps[0]}") or {}
+        except BrokerError as exc:
+            out.append({"code": code, "error": str(exc)[:120]})
+            continue
+        spot = num(p.get("underlying_ltp"))
+        calls, puts = [], []
+        for k, row in (p.get("strikes") or {}).items():
+            strike = num(k)
+            if strike is None:
+                continue
+            for side, bucket in (("CE", calls), ("PE", puts)):
+                o = (row or {}).get(side) or {}
+                if o:
+                    bucket.append(chain_side(strike, spot, o.get("ltp"), o.get("open_interest"), None,
+                                             o.get("volume"), (o.get("greeks") or {}).get("iv")))
+        out.append(tape_summary(code, exps[0], calls, puts))
+    return out

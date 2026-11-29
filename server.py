@@ -3850,10 +3850,11 @@ def build_flow():
 
 
 def _flow_broker():
-    """The reader's own US broker, when its file serves option chains (Tradier, Alpaca, tastytrade) and its
-    session is alive: Flow asks it first, through the reader's connection on this computer."""
+    """The reader's own broker, when its file serves US option chains (Tradier, Alpaca, tastytrade,
+    Questrade) and its session is alive: Flow asks it first, through the reader's connection on
+    this computer."""
     mod = ADAPTER["mod"]
-    if mod is None or mod.META.get("region") != "us" or broker_health["dead"]:
+    if mod is None or broker_health["dead"]:
         return None
     fn = getattr(mod, "option_chain", None)
     cli = _client() if fn else None
