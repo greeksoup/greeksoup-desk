@@ -370,7 +370,10 @@ def build(symbols, held, spot=None, broker=None):
             via = _from_broker(broker, sym)
         if via:
             chain, px, feed = via
-            if any(c.get("oi") is None for c in chain) and not record_paused:
+            # Brokers price only the first expiries of the window (and tastytrade only the strikes
+            # near the money), so the public record always fills the rest: open interest the broker
+            # lacks, and every contract it did not send, so the totals and walls cover the window.
+            if not record_paused:
                 rec = fetch_chain(sym)
                 chain = merge_oi(chain, rec if isinstance(rec, list) else None)
                 time.sleep(0.4)

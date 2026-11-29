@@ -468,3 +468,17 @@ def test_zerodha_tape_on_the_free_plan_says_so(monkeypatch):
     monkeypatch.setattr(zerodha_kite.requests, "get",
                         lambda *a, **k: Answer(403, {"status": "error", "error_type": "PermissionException"}))
     assert zerodha_kite.tape({"headers": {}}) == [{"code": "NIFTY", "error": "Zerodha's market data needs the paid Kite Connect plan."}]
+
+
+def test_flow_fills_expiries_past_the_brokers_first_eight_from_the_record(monkeypatch, tmp_path):
+    """2026-11-30.155: a broker with open interest on every contract (Tradier, Questrade) still
+    gets the expiries it did not send from the record, so the monthly a few weeks out counts."""
+    monkeypatch.setattr(options_us, "SNAP_DIR", str(tmp_path))
+    monkeypatch.setattr(options_us, "PAUSE_FILE", str(tmp_path / "_paused_until"))
+    record = [{"exp": D1, "cp": "C", "strike": 100.0, "oi": 4000}, {"exp": D2, "cp": "P", "strike": 90.0, "oi": 90000}]
+    monkeypatch.setattr(options_us, "fetch_chain", lambda s: record)
+    chain = [_priced(D1, "C", 100, 2.0, 50, 4100, 0.30), _priced(D1, "P", 100, 1.8, 40, 3000, 0.31)]
+    broker = {"label": "Tradier", "chain": lambda s: {"spot": 100.0, "contracts": [dict(c) for c in chain], "feed": "live"}}
+    n = options_us.build(["AAPL"], set(), broker=broker)["names"][0]
+    assert n["call_oi"] == 4100                                  # the broker's own figure is kept
+    assert n["put_oi"] == 3000 + 90000                            # the later expiry joins from the record
