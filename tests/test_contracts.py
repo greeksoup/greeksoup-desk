@@ -2063,3 +2063,29 @@ def test_flow_reads_open_interest_and_stops_after_twenty_refusals(monkeypatch, t
     out = options_us.build([f"S{i}" for i in range(30)], set())
     assert out["stopped"] and len(calls) == options_us.BREAKER
     assert options_us.build(["AAPL"], set())["stopped"] and len(calls) == options_us.BREAKER, "paused: no more reads"
+
+
+def test_sign_in_runs_each_apps_own_login_command(monkeypatch):
+    """Issue 11: Sign in opened the bare `claude`, which asks for a login only on its first run;
+    a reader who had opened Claude Code before got the trust-this-folder question and no sign-in.
+    Apps with a login command of their own get that command, by the full path the desk found,
+    and the apps without one tell the reader what to type in the window."""
+    import plugins as desk_plugins
+    import server
+    apps = desk_plugins.APPS
+    assert apps["claude"]["signin"] == "claude auth login" and "relogin" not in apps["claude"]
+    assert apps["codex"]["signin"] == "codex login" and apps["grok"]["signin"] == "grok login"
+    assert apps["kimi"]["signin"] == "kimi login" and apps["cursor-agent"]["signin"] == "cursor-agent login"
+    for key in ("gemini", "qwen"):
+        assert apps[key]["signin"] == key and apps[key]["relogin"] == "/auth"
+    seen = []
+    monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: seen.append((a, k)))
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    monkeypatch.setattr(desk_plugins, "_which", lambda name: "/Users/a b/.local/bin/" + name)
+    r = server.open_signin_window("claude")
+    assert r["ok"] and "/auth" not in r["text"]
+    script = seen[-1][0][0][-1]
+    assert script == 'tell application "Terminal" to do script "\\"/Users/a b/.local/bin/claude\\" auth login"'
+    r = server.open_signin_window("gemini")
+    assert "type /auth" in r["text"]
+    assert server.open_signin_window("nope")["ok"] is False

@@ -177,12 +177,17 @@ def block_files():
 APPS = {
     # The apps the desk knows how to hand a question to. Each one is the maker's own command-line
     # app, run as the reader would run it; the desk never sees the login. `signin` is what a
-    # terminal window runs so the reader can sign in inside the app itself.
+    # terminal window runs so the reader can sign in: the app's own login command where it has
+    # one (Claude Code, Codex, Grok, Kimi, Cursor), since the bare app asks for a login only on
+    # its first run and otherwise opens straight to its prompt (issue 11: Claude Code asked to
+    # trust the folder and never signed in). `relogin` is what to type inside the app when its
+    # window opens without asking (Gemini and Qwen have no login command), or when an older
+    # copy of the app has no login command of its own (Kimi).
     # `model_flag` is the app's own switch for picking a model; `models` the names the desk
     # offers in the Ask box (the app's default always comes first, and any name the reader
     # types is passed through as typed). An app without a flag picks its own model.
     "claude": {"label": "Claude Code", "pays": "your Claude subscription", "site": "https://claude.com/product/claude-code",
-               "signin": "claude", "relogin": "/login", "model_flag": "--model",
+               "signin": "claude auth login", "model_flag": "--model",
                "models": [["claude-opus-5", "Opus 5"], ["claude-fable-5-1", "Fable 5.1"], ["claude-fable-5", "Fable 5"],
                           ["claude-opus-4-8", "Opus 4.8"], ["claude-opus-4-7", "Opus 4.7"], ["claude-opus-4-6", "Opus 4.6"],
                           ["claude-sonnet-5", "Sonnet 5"], ["claude-sonnet-4-6", "Sonnet 4.6"], ["claude-haiku-4-5", "Haiku 4.5"]]},
@@ -195,8 +200,8 @@ APPS = {
     "gemini": {"label": "Gemini CLI", "pays": "your Google account", "site": "https://github.com/google-gemini/gemini-cli", "signin": "gemini", "relogin": "/auth",
                "model_flag": "-m", "models": [["gemini-3-pro-preview", "Gemini 3 Pro"], ["gemini-3-flash-preview", "Gemini 3 Flash"],
                                               ["gemini-2.5-pro", "Gemini 2.5 Pro"], ["gemini-2.5-flash", "Gemini 2.5 Flash"]]},
-    "kimi": {"label": "Kimi Code", "pays": "your Kimi account", "site": "https://www.kimi.com/code", "signin": "kimi"},
-    "grok": {"label": "Grok Build", "pays": "your xAI account", "site": "https://x.ai/build", "signin": "grok",
+    "kimi": {"label": "Kimi Code", "pays": "your Kimi account", "site": "https://www.kimi.com/code", "signin": "kimi login", "relogin": "/login"},
+    "grok": {"label": "Grok Build", "pays": "your xAI account", "site": "https://x.ai/build", "signin": "grok login",
              "model_flag": "-m", "models": [], "list_cmd": ["models"]},
     "qwen": {"label": "Qwen Code", "pays": "your Qwen account", "site": "https://qwen.ai/qwencode", "signin": "qwen", "relogin": "/auth",
              "model_flag": "-m", "models": []},

@@ -4501,10 +4501,16 @@ def open_signin_window(app):
     if not a:
         return {"ok": False, "error": "no such app"}
     cmd = a["signin"]
+    # the app as the desk found it, by its full path: a terminal's own PATH can miss the folder
+    # an agent was installed into (~/.npm-global/bin, ~/.local/bin) even when the desk found it
+    path = desk_plugins._which(app)
+    if path:
+        cmd = (f'"{path}"' if " " in path else path) + cmd[len(cmd.split(" ")[0]):]
     try:
         if sys.platform == "darwin":
+            script = cmd.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(["osascript", "-e", 'tell application "Terminal" to activate',
-                              "-e", f'tell application "Terminal" to do script "{cmd}"'])
+                              "-e", f'tell application "Terminal" to do script "{script}"'])
         elif sys.platform.startswith("win"):
             subprocess.Popen(f'start "GreekSoup sign in" cmd /k {cmd}', shell=True)
         else:
@@ -4514,7 +4520,9 @@ def open_signin_window(app):
             subprocess.Popen([term, "-e", cmd] if "gnome" not in term else [term, "--", "bash", "-lc", cmd])
     except OSError as exc:
         return {"ok": False, "error": f"Could not open a terminal ({exc}). Open one yourself and run: {cmd}"}
-    return {"ok": True, "text": f"A terminal window opened with {a['label']}. Its sign-in runs in your browser; when it says you are in, close that window and come back here."}
+    typed = a.get("relogin")
+    tip = (f" If it opens without asking you to sign in, type {typed} in that window and press Enter." if typed else "")
+    return {"ok": True, "text": f"A terminal window opened with {a['label']}'s sign-in. It continues in your browser;{tip} when it says you are in, close that window and come back here."}
 
 
 # What the whole desk holds, one line per screen, so SuperAnalyst knows where an answer
