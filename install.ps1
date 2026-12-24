@@ -36,7 +36,7 @@ $Repo = "greeksoup/greeksoup-desk"
 $Mirror = "shikshan-nivesh/greeksoup"
 # The version this installer puts down. The desk offers anything newer through its own
 # signed update strip, so a new install is never left behind.
-$DeskVersion = "2026-11-07.145"
+$DeskVersion = "2026-12-24.157"
 $ZipUrls = @("https://codeload.github.com/$Repo/zip/refs/tags/$DeskVersion",
              "https://gitlab.com/$Mirror/-/archive/$DeskVersion/greeksoup-$DeskVersion.zip")
 $Dest = if ($env:GREEKSOUP_HOME) { $env:GREEKSOUP_HOME } else { Join-Path $env:USERPROFILE "GreekSoup" }

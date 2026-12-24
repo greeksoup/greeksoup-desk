@@ -41,7 +41,7 @@ REPO="greeksoup/greeksoup-desk"
 MIRROR="shikshan-nivesh/greeksoup"
 # The version this installer puts down. The desk offers anything newer through its own
 # signed update strip, so a new install is never left behind.
-DESK_VERSION="2026-11-07.145"
+DESK_VERSION="2026-12-24.157"
 ZIP_URL="https://codeload.github.com/$REPO/zip/refs/tags/$DESK_VERSION"
 MIRROR_ZIP_URL="https://gitlab.com/$MIRROR/-/archive/$DESK_VERSION/greeksoup-$DESK_VERSION.zip"
 # python.org's Mac installer, pinned: the file's SHA-256 and the signer Apple must vouch for

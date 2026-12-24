@@ -147,3 +147,18 @@ def test_a_release_signed_by_another_key_is_refused(tmp_path):
     with pytest.raises(ValueError, match="not signed by the GreekSoup team"):
         ns["check_and_unpack"](z, str(out), "2099-01-01.1")    # the real keys, a test signature
     assert list(out.iterdir()) == []
+
+
+def test_the_installer_never_falls_a_month_behind():
+    """New readers got the 7 November desk until 24 December 2026, with a dead options source and
+    a broken sign-in, because nothing said the installers' version had aged. After a release is
+    tagged, move DESK_VERSION in install.sh and $DeskVersion in install.ps1 to it (and the copies
+    greeksoup.ai serves)."""
+    from datetime import date
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    read = lambda n: open(os.path.join(root, n), encoding="utf-8").read()  # noqa: E731
+    pins = {re.search(r'DESK_VERSION="([\d.-]+)"', read("install.sh")).group(1), re.search(r'\$DeskVersion = "([\d.-]+)"', read("install.ps1")).group(1)}
+    assert len(pins) == 1, "install.sh and install.ps1 put down different versions"
+    day = lambda v: date.fromisoformat(v.split(".")[0])  # noqa: E731
+    newest = read("VERSION").split()[0]
+    assert (day(newest) - day(pins.pop())).days <= 30, "the installers put down a desk over a month older than the newest release"
