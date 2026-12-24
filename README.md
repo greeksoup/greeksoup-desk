@@ -160,6 +160,8 @@ And **Settings**, the last entry in the sidebar: your broker, picked from the li
 
 ## What runs with no key at all
 
+If a screen looks empty, Settings has **Is every source answering?** under Your desk: it asks each free source for a small real answer and says which one is resting or has changed. `python sources.py` does the same from a terminal.
+
 With no key of any kind the desk still starts and every screen opens; only the broker half of Desk · Home waits for a broker. Live with no key: the US panels of Desk · Home, Desk · Book, Watch · Home once a home market is picked in Settings, Watch · US, Global, Risk, Macro, Calendar, Funds, Flow, Short, Capitol, Chain, Commodities, Notes, and the ticker page's chart, quote, ratios, insider table, street estimates, news, dividend payments and four years of statements. The broker key lights up Desk · Home and puts the broker's own ticks and order book under Watch · Home. A free Shikshan Nivesh Data key fills the rest of the ticker page from SEC filings: six years of statements, the ratio history, segments, peers, the dividend record by year and the DCF.
 
 ## Your own market on the Commodities screen

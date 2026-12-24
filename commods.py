@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+import freefeed
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 def _find(name):
     """The project root first, then data/ (the public desk keeps its editable
@@ -133,18 +135,12 @@ def _cput(name, data):
 
 # ---- Yahoo -------------------------------------------------------------------
 def _yahoo_chart(symbol, rng, interval="1d"):
-    # the bare "Mozilla/5.0" agent is the one Yahoo serves keyless without a
-    # 429; a full browser string gets throttled. One polite retry on 429.
+    # through the desk's one door to Yahoo, so the board waits its turn with every other
+    # screen and rests when Yahoo asks for it; half a second between its own names
     with _yahoo_gate:
-        for attempt in (1, 2):
-            r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-                             params={"range": rng, "interval": interval},
-                             headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-            if r.status_code != 429:
-                break
-            time.sleep(4 * attempt)
-        time.sleep(0.8)
-    if r.status_code != 200:
+        r = freefeed._get(f"/v8/finance/chart/{symbol}", {"range": rng, "interval": interval}, timeout=20)
+        time.sleep(0.5)
+    if r is None:
         return None, {}
     res = r.json().get("chart", {}).get("result")
     if not res:

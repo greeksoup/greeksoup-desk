@@ -190,7 +190,7 @@ const MARK_SVG = '<svg viewBox="0 0 120 120" aria-hidden="true"><path d="M22 38l
     guideData = g;
     let el = document.getElementById("guide");
     if (!g || !g.shown) { if (el) el.remove(); return; }
-    if (!el) { el = document.createElement("aside"); el.id = "guide"; document.body.appendChild(el); }
+    if (!el) { el = document.createElement("aside"); el.id = "guide"; (document.getElementById("guidehost") || document.body).appendChild(el); }
     const done = g.steps.filter(s => s.done).length;
     const v = g.vault || {};
     let vaultPick = "";
@@ -201,10 +201,23 @@ const MARK_SVG = '<svg viewBox="0 0 120 120" aria-hidden="true"><path d="M22 38l
         (v.synced || []).map(s => `<button type="button" data-v="${esc(s.path)}">${esc(s.label)} › GreekSoup</button>`).join("") +
         `<button type="button" data-v="other">Another folder…</button></div></div>`;
     }
-    el.innerHTML = `<div class="gh"><b>Getting started</b><span class="gc">${done} of ${g.steps.length}</span><button type="button" class="gx" title="Close for now">×</button></div>` +
+    el.innerHTML = `<div class="gh"><b role="button" tabindex="0" title="Open or fold the list">Getting started</b><span class="gc">${done} of ${g.steps.length}</span><button type="button" class="gx" title="Close for now">×</button></div>` +
       g.steps.map((s, i) => `<div class="gs ${s.done ? "done" : ""}"><label class="gt"><input type="checkbox" data-k="${s.key}" ${s.done ? "checked" : ""}><span></span></label>` +
         `<div class="gb"><a href="${esc(s.href)}">${i + 1}. ${esc(s.label)}</a><div class="gtx">${esc(s.text)}</div>${i === 0 ? vaultPick : ""}</div></div>`).join("") +
       `<div class="gf"><button type="button" class="gdone">Done, hide this</button><span class="gn">Comes back from Settings, under This desk.</span></div>`;
+    // set into the page on Desk · Home; one line in the corner of every other screen, which a
+    // click unfolds, so it never sits on a table's last columns
+    const home = !!document.getElementById("guidehost");
+    // full on the first opens; once a step is done it starts folded, and a fold by hand is remembered
+    const kept = home ? store.getItem("guide_home") : null;
+    let open = home ? (kept ? kept === "1" : done === 0) : false;
+    try { if (!home) open = sessionStorage.getItem("guide_open") === "1"; } catch (e) { /* fine */ }
+    el.classList.toggle("inpage", home);
+    el.classList.toggle("slim", !open);
+    const fold = () => { const o = el.classList.toggle("slim"); if (home) store.setItem("guide_home", o ? "0" : "1"); else try { sessionStorage.setItem("guide_open", o ? "0" : "1"); } catch (e) { /* fine */ } };
+    const head = el.querySelector(".gh b");
+    head.onclick = fold;
+    head.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fold(); } };
     el.querySelector(".gx").onclick = () => { el.remove(); try { sessionStorage.setItem("guide_hidden", "1"); } catch (e) { /* fine */ } };
     el.querySelector(".gdone").onclick = async () => { renderGuide(await post("/api/guide", { done: true })); };
     el.querySelectorAll("input[data-k]").forEach(i => i.onchange = async () => { renderGuide(await post("/api/guide", { tick: i.dataset.k, on: i.checked })); });

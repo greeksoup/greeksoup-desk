@@ -48,7 +48,7 @@ def yahoo_events(sym):
     if not s:
         # an empty answer is "no events" when the feed is up, and "ask again" when
         # it has just said too many requests and backed off
-        return None if freefeed._Y.get("next_try", 0) > time.time() else []
+        return None if freefeed._Y.get("next_try", 0) > time.time() or freefeed.resting() else []
     ev = s.get("calendarEvents") or {}
     earn = ev.get("earnings") or {}
     out = []
@@ -78,29 +78,39 @@ def _mdy(text):
     return f"{m.group(3)}-{m.group(1)}-{m.group(2)}" if m else None
 
 
+_nasdaq = {"until": 0.0}      # when it last failed to answer: left alone for half an hour
+
+
+def _nasdaq_get(path, **params):
+    """One read of Nasdaq's site: the JSON's data block, or None. Eight seconds at most, and a
+    site that does not answer is not asked again for half an hour: two waits of fifteen seconds
+    for each of twenty names once kept the Calendar loading for minutes."""
+    if time.time() < _nasdaq["until"]:
+        return None
+    try:
+        r = requests.get("https://api.nasdaq.com/api/" + path, params=params, headers=_NASDAQ_UA, timeout=8)
+        return (r.json().get("data") or {}) if r.status_code == 200 else {}
+    except requests.RequestException:
+        _nasdaq["until"] = time.time() + 1800
+        return None
+    except ValueError:
+        return {}
+
+
 def nasdaq_events(sym):
     """The same events for a US listing from Nasdaq's own site, no key: the
     expected results date and the dividend dates. The second source, for the
     days Yahoo's free feed says too many requests."""
     out = []
-    try:
-        r = requests.get(f"https://api.nasdaq.com/api/analyst/{sym}/earnings-date", headers=_NASDAQ_UA, timeout=15)
-        text = ((r.json().get("data") or {}).get("reportText") or "") if r.status_code == 200 else ""
-        d = _mdy(text)
-        if d:
-            out.append({"date": d, "kind": "results", "what": "Results (expected)", "detail": "date estimated from past reporting dates until the company confirms it"})
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        r = requests.get(f"https://api.nasdaq.com/api/quote/{sym}/dividends", params={"assetclass": "stocks"}, headers=_NASDAQ_UA, timeout=15)
-        data = (r.json().get("data") or {}) if r.status_code == 200 else {}
-        exd, pay = _mdy(data.get("exDividendDate") or ""), _mdy(data.get("dividendPaymentDate") or "")
-        if exd:
-            out.append({"date": exd, "kind": "ex_dividend", "what": "Goes ex-dividend", "detail": (data.get("annualizedDividend") and f"annual dividend {data['annualizedDividend']}") or ""})
-        if pay:
-            out.append({"date": pay, "kind": "dividend", "what": "Dividend paid", "detail": ""})
-    except Exception:  # noqa: BLE001
-        pass
+    d = _mdy((_nasdaq_get(f"analyst/{sym}/earnings-date") or {}).get("reportText") or "")
+    if d:
+        out.append({"date": d, "kind": "results", "what": "Results (expected)", "detail": "date estimated from past reporting dates until the company confirms it"})
+    data = _nasdaq_get(f"quote/{sym}/dividends", assetclass="stocks") or {}
+    exd, pay = _mdy(data.get("exDividendDate") or ""), _mdy(data.get("dividendPaymentDate") or "")
+    if exd:
+        out.append({"date": exd, "kind": "ex_dividend", "what": "Goes ex-dividend", "detail": (data.get("annualizedDividend") and f"annual dividend {data['annualizedDividend']}") or ""})
+    if pay:
+        out.append({"date": pay, "kind": "dividend", "what": "Dividend paid", "detail": ""})
     return out or None
 
 

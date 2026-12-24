@@ -282,6 +282,16 @@ table.others td{text-align:left;vertical-align:top;font-size:11.5px;color:var(--
     </div>
   </div>
 
+  <!-- Where the numbers come from -->
+  <div class="panel" data-tab="desk" id="sources">
+    <div class="panel-h"><h2>Is every source answering?</h2><span class="st" id="so_status"></span></div>
+    <div class="body">
+      <div class="kv" style="margin-bottom:10px">The desk reads its numbers from free public sources. This asks each one for a small real answer and looks inside it, so a blank screen can be told apart from a source that is resting or has changed. Nothing about you is sent.</div>
+      <div id="so_rows"></div>
+      <div class="btns" style="margin-top:12px"><button class="ghost" id="so_go" type="button">Check the sources now</button><span class="kv" id="so_txt"></span></div>
+    </div>
+  </div>
+
   <!-- Your files -->
   <div class="panel" data-tab="desk">
     <div class="panel-h"><h2>Your files</h2><span class="st" id="f_status"></span></div>
@@ -675,6 +685,17 @@ $("hd_file").addEventListener("change",async()=>{
 loadHoldings();
 $("s_upd").onchange=async()=>{ const r=await post("/api/settings/save",{DESK_AUTO_UPDATE:$("s_upd").checked?"on":"off"}); if(r.ok){ render(r.state); say("s_msg","Saved.","ok"); } };
 $("g_again").onclick=()=>{ if(window.deskGuide) window.deskGuide.show(); };
+$("so_go").onclick=async()=>{
+  const b=$("so_go"); b.disabled=true; $("so_txt").textContent="Asking each source, up to twenty seconds…";
+  try{
+    const d=await (await fetch("/api/sources",{cache:"no-store"})).json(); const W={ok:["Working","var(--pos)"],resting:["Resting","var(--warn,#d9a441)"],broken:["Not working","var(--neg)"]};
+    $("so_rows").innerHTML=d.rows.map(r=>`<div class="row" style="align-items:baseline"><label>${esc(r.name)}</label><div class="kv"><b style="color:${(W[r.state]||W.broken)[1]}">${(W[r.state]||W.broken)[0]}</b> · ${esc(r.text)}<br><span class="hint">feeds ${esc(r.feeds)}</span></div></div>`).join("");
+    const bad=d.rows.filter(r=>r.state==="broken").length, rest=d.rows.filter(r=>r.state==="resting").length;
+    $("so_status").textContent=bad?`${bad} not working`:rest?`${rest} resting`:"all working";
+    $("so_txt").textContent=(bad?"A source that is not working is ours to fix: Tell us, at the foot of the sidebar, sends this to us. ":"")+"Read at "+new Date(d.at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})+".";
+  }catch(e){ $("so_txt").textContent="The desk did not answer. Reload the page and press it again."; }
+  b.disabled=false;
+};
 /* the apps you already pay for: found on this computer or not, use one for Ask, sign in through its own window */
 async function loadApps(){
   let d; try{ d=await (await fetch("/api/ai/apps",{cache:"no-store"})).json(); }catch(e){ $("a_apps").textContent="The apps could not be read."; return; }

@@ -231,7 +231,7 @@ def build(our_symbols, window_days=WINDOW_DAYS, min_buy=MIN_BUY_USD):
            "window_days": window_days, "min_buy_usd": min_buy,
            "fetched_rows": read, "purchase_rows": len(buys),
            "source": "edgar",
-           "note": "EDGAR direct: book and watchlist names only; a whole-market cluster scan needs the feed key",
+           "note": "EDGAR direct: the names on your book and watchlists",
            "refused": refused, "partial": partial,
            "all_refused": bool(names) and len(refused) == len(names),
            "ts": datetime.now().strftime("%Y-%m-%d %H:%M")}

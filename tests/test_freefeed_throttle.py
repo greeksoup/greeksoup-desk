@@ -12,8 +12,12 @@ class _R:
 
 def _run(monkeypatch, codes):
     seq = iter(codes)
-    monkeypatch.setattr(freefeed.requests, "get", lambda *a, **k: _R(next(seq, codes[-1])))
+    asked = []
+    monkeypatch.setattr(freefeed.requests, "get", lambda *a, **k: asked.append(a) or _R(next(seq, codes[-1])))
     monkeypatch.setitem(freefeed._throttle, "until", 0.0)
+    monkeypatch.setitem(freefeed._throttle, "n", 0)
+    monkeypatch.setattr(freefeed, "_answers", {})
+    _run.asked = asked
     return freefeed._get("/v8/finance/chart/X", {})
 
 
@@ -22,10 +26,16 @@ def test_unknown_symbol_does_not_pause_the_feed(monkeypatch):
     assert not freefeed.resting()
 
 
-def test_too_many_requests_pauses_five_minutes(monkeypatch):
+def test_a_refusal_is_one_request_and_a_rest_that_grows(monkeypatch):
+    """One refused name used to cost ten requests (five browser strings on two hosts), which kept
+    the refusal going and left a new desk with no prices (24 December 2026)."""
     assert _run(monkeypatch, [429]) is None
-    assert freefeed.resting()
-    assert freefeed._throttle["until"] - time.time() > 240
+    assert len(_run.asked) == 1 and freefeed.resting()
+    assert 50 < freefeed._throttle["until"] - time.time() <= 61
+    for low, high in ((110, 121), (290, 301), (290, 301)):
+        freefeed._throttle["until"] = 0.0
+        freefeed._get("/v8/finance/chart/X", {})
+        assert low < freefeed._throttle["until"] - time.time() <= high
 
 
 def test_no_answer_at_all_pauses_one_minute(monkeypatch):
@@ -37,10 +47,34 @@ def test_no_answer_at_all_pauses_one_minute(monkeypatch):
     assert 0 < freefeed._throttle["until"] - time.time() <= 61
 
 
-def test_success_after_a_429_is_returned(monkeypatch):
-    r = _run(monkeypatch, [429, 200])
-    assert r is not None and r.status_code == 200
-    assert not freefeed.resting()
+def test_a_good_answer_clears_the_count_and_is_kept_a_few_seconds(monkeypatch):
+    monkeypatch.setitem(freefeed._throttle, "n", 2)
+    r = _run(monkeypatch, [200])
+    freefeed._get("/v8/finance/chart/X", {})
+    assert r.status_code == 200 and len(_run.asked) == 1
+    assert freefeed._throttle["n"] == 0 and not freefeed.resting()
+
+
+def test_a_list_is_read_twenty_names_to_a_request(monkeypatch):
+    calls = []
+
+    class Batch(_R):
+        def __init__(self, names):
+            self.status_code, self.names = 200, names
+
+        def json(self):
+            return {"spark": {"result": [{"symbol": n, "response": [{"meta": {"regularMarketPrice": 11.0, "currency": "USD"},
+                    "indicators": {"quote": [{"close": [9.0, 10.0, 11.0]}]}}]} for n in self.names if n != "ZZZZ"]}}
+    monkeypatch.setattr(freefeed.requests, "get", lambda u, params=None, **k: calls.append(u) or Batch(params["symbols"].split(",")))
+    monkeypatch.setitem(freefeed._throttle, "until", 0.0)
+    monkeypatch.setattr(freefeed, "_answers", {})
+    monkeypatch.setattr(freefeed, "_quotes", {})
+    names = [f"N{i}" for i in range(23)] + ["BRK.B", "ZZZZ"]
+    got = freefeed.quotes(names)
+    assert len(calls) == 2 and len(got) == 24 and "ZZZZ" not in got
+    assert got["BRK.B"]["prev"] == 10.0 and round(got["BRK.B"]["day_pct"], 6) == 10.0
+    freefeed.fresh_quote("BRK.B")["code"] = "changed"
+    assert freefeed.quote("BRK.B")["code"] == "BRK.B" and len(calls) == 2
 
 
 def test_why_empty_tells_unknown_from_paused(monkeypatch):
@@ -78,3 +112,16 @@ def test_insiders_name_a_refused_source(monkeypatch):
     monkeypatch.setattr(sec_form4, "_tx_cache", {})
     out = sec_form4.build(["AAPL", "MSFT"])
     assert out["refused"] == ["AAPL", "MSFT"] and out["all_refused"] and out["_ttl"] == 600
+
+
+def test_calendar_leaves_a_silent_nasdaq_alone(monkeypatch):
+    import calendar_desk as c
+    asked = []
+
+    def silent(*a, **k):
+        asked.append(k["timeout"])
+        raise c.requests.ReadTimeout("no answer")
+    monkeypatch.setattr(c.requests, "get", silent)
+    monkeypatch.setitem(c._nasdaq, "until", 0.0)
+    assert [c.nasdaq_events(s) for s in ("AAPL", "MSFT", "NVDA")] == [None] * 3
+    assert asked == [8]

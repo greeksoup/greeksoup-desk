@@ -373,6 +373,18 @@ html[data-rail="min"] #alertbar{left:var(--railc)}
 #guide{position:fixed;right:16px;bottom:16px;z-index:69;width:min(400px,92vw);background:var(--panel);color:var(--ink);border:1px solid var(--line2);
   border-radius:12px;box-shadow:0 14px 40px rgba(0,0,0,.28);font-size:12.5px;max-height:80vh;overflow:auto}
 #guide .gh{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid var(--line);font-size:13px}
+#guide .gh b{cursor:pointer}
+#guide .gh b:hover{color:var(--accent)}
+#guide.inpage{position:static;width:auto;max-height:none;box-shadow:none;margin-bottom:16px;border-color:var(--line);display:grid;grid-template-columns:1.7fr repeat(4,minmax(0,1fr))}
+#guide.inpage .gh,#guide.inpage .gf{grid-column:1/-1}
+#guide.inpage .gs{border-bottom:0;padding:11px 14px}
+#guide.inpage .gs+.gs{border-left:1px solid var(--line)}
+#guide.inpage .gf{border-top:1px solid var(--line)}
+#guide.inpage.slim{display:block}
+@media(max-width:1100px){#guide.inpage{grid-template-columns:minmax(0,1fr)}#guide.inpage .gvp{overflow-wrap:anywhere}#guide.inpage .gs+.gs{border-left:0;border-top:1px solid var(--line)}}
+#guide.slim{width:auto;max-height:none;overflow:hidden}
+#guide.slim .gs,#guide.slim .gf{display:none}
+#guide.slim .gh{border-bottom:0;padding:8px 13px}
 #guide .gc{font-size:11px;color:var(--muted)}
 #guide .gx{margin-left:auto;background:none;border:0;color:var(--muted);font-size:18px;cursor:pointer;line-height:1}
 #guide .gx:hover{color:var(--accent)}

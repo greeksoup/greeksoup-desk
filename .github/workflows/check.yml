@@ -17,8 +17,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -q -r requirements.txt pytest
+      - run: python -m pip install -q -r requirements.txt pytest pyflakes
       - run: python -m pytest tests -q
+      # a name used and never imported passes the tests until a screen asks for it
+      - run: python -m pyflakes *.py brokers markets data_providers | grep "undefined name" && exit 1 || true
       - run: python doctor.py --offline
 
   install-sh:

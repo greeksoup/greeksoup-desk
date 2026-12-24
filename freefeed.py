@@ -17,23 +17,25 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-# Yahoo throttles by the pair (address, browser string), verified 16 September 2026: the same
-# request answered 429 with one string and 200 with another from the same computer. So the
-# desk keeps a few ordinary browser strings, and when one is throttled it moves to the next
-# and stays there, which keeps a reader's desk answering through a burst.
-UAS = [
-    {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0 Safari/537.36"},
-    {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"},
-    {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"},
-    {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0 Safari/537.36"},
-    {"User-Agent": "Mozilla/5.0"},
-]
-_ua = {"i": 0}
-UA = UAS[0]                     # kept for callers that read it; _get uses the one that works
+# One plain browser string and no swapping (24 December 2026). The desk used to keep five and
+# try each on both hosts when Yahoo said too many requests, so one refused name cost ten
+# requests, a list of ten cost a hundred, and the refusal lasted longer. Now it asks for less:
+# lists are read twenty names to a request, requests leave a little apart, an answer is kept a
+# few seconds for the next screen, and a refusal is taken at its word (a minute's rest, then
+# longer if Yahoo says it again).
+UA = {"User-Agent": "Mozilla/5.0"}
 _Y = {"session": None, "crumb": None, "next_try": 0.0}
 _lock = threading.Lock()
-_throttle = {"until": 0.0}      # chart/search endpoints: five minutes off when every string is throttled
+_throttle = {"until": 0.0, "n": 0}      # n: refusals in a row; one good answer sets it back to 0
+RESTS = (60, 120, 300)                  # seconds off after the first, second and later refusals
 _why = threading.local()        # why this thread's last request came back empty: "unknown" or "paused"
+_pace = {"next": 0.0}
+_pace_lock = threading.Lock()
+GAP = 0.12                              # seconds between the starts of two requests
+_answers = {}                           # (path, params) -> (at, response): the same question inside KEEP seconds
+KEEP = 20
+_quotes = {}                            # symbol -> (at, quote), filled twenty names to a request
+last_ok = {"at": 0.0}                   # when Yahoo last answered, for the source check on Settings
 
 # Yahoo spells a US share class with a dash (BRK-B, BF-B) where the exchanges, the SEC and the
 # desk use a dot (BRK.B). A dot is also how Yahoo marks another exchange (7203.T, RELIANCE.NS,
@@ -51,38 +53,68 @@ def ysym(symbol):
     return s
 
 
-def _get(path, params):
-    """GET against Yahoo: the browser string that last worked first, the others on a 429, the
-    second host as a retry; five minutes off only when all of them are throttled."""
+def _wait_turn():
+    """Requests leave GAP seconds apart whatever thread they come from, so opening several
+    screens at once is a queue and not a burst."""
+    with _pace_lock:
+        now = time.time()
+        at = max(now, _pace["next"])
+        _pace["next"] = at + GAP
+    if at > now:
+        time.sleep(at - now)
+
+
+def refused(seconds=None):
+    """Yahoo said too many requests: rest, longer each time it says so again."""
+    if time.time() < _throttle["until"]:
+        return                          # requests already on their way when the rest began count once
+    n = _throttle["n"]
+    _throttle["n"] = n + 1
+    _throttle["until"] = time.time() + max(RESTS[min(n, len(RESTS) - 1)], min(seconds or 0, 900))
+
+
+def _get(path, params, timeout=15):
+    """GET against Yahoo. One request; the second host only when the first gave no answer at
+    all. While the feed rests nothing is asked."""
     _why.last = "paused"
+    key = (path, tuple(sorted((k, str(v)) for k, v in params.items())))
+    hit = _answers.get(key)
+    if hit and time.time() - hit[0] < KEEP:
+        return hit[1]
     if time.time() < _throttle["until"]:
         return None
-    n = len(UAS)
-    throttled = answered = False
-    for k in range(n):
-        idx = (_ua["i"] + k) % n
-        for host in ("query1", "query2"):
+    answered = False
+    for host in ("query1", "query2"):
+        _wait_turn()
+        if time.time() < _throttle["until"]:
+            return None                 # refused while this one waited its turn
+        try:
+            r = requests.get(f"https://{host}.finance.yahoo.com{path}", params=params, headers=UA, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            continue
+        answered = True
+        if r.status_code == 200:
+            _throttle["n"] = 0
+            last_ok["at"] = time.time()
+            if len(_answers) > 60:
+                for k in sorted(list(_answers), key=lambda k: _answers.get(k, (0,))[0])[:30]:
+                    _answers.pop(k, None)
+            _answers[key] = (time.time(), r)
+            return r
+        if r.status_code == 404:
+            # Yahoo has no such symbol: that name fails, and the feed stays on for every other
+            # name (a single mistyped ticker used to silence the whole desk for five minutes)
+            _why.last = "unknown"
+            return None
+        if r.status_code == 429:
             try:
-                r = requests.get(f"https://{host}.finance.yahoo.com{path}", params=params, headers=UAS[idx], timeout=15)
-            except Exception:  # noqa: BLE001
-                continue
-            if r.status_code == 200:
-                _ua["i"] = idx
-                return r
-            if r.status_code == 404:
-                _why.last = "unknown"
-                # Yahoo has no such symbol: that name fails, and the feed stays on for every other
-                # name (a single mistyped ticker used to silence the whole desk for five minutes)
-                return None
-            answered = True
-            if r.status_code == 429:
-                throttled = True
-            else:
-                break
-    if throttled:
-        _throttle["until"] = time.time() + 300      # Yahoo said too many requests: five minutes off
-    elif not answered:
-        _throttle["until"] = time.time() + 60       # no answer at all (offline): a minute, not five
+                asked = int((getattr(r, "headers", None) or {}).get("Retry-After") or 0)
+            except ValueError:
+                asked = 0
+            refused(asked)
+        return None
+    if not answered:
+        _throttle["until"] = time.time() + 60       # no answer at all (offline): a minute
     return None
 
 
@@ -116,9 +148,12 @@ def _auth():
             return True
         if time.time() < _Y["next_try"]:
             return False
+        if resting():
+            return False
         try:
             s = requests.Session()
-            s.headers.update(UAS[_ua["i"]])
+            s.headers.update(UA)
+            _wait_turn()
             s.get("https://fc.yahoo.com", timeout=10)
             crumb = s.get("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=10).text
             if crumb and "<" not in crumb and len(crumb) < 40:
@@ -175,6 +210,16 @@ def dividends(symbol):
     return sorted(out, key=lambda x: x["date"], reverse=True)
 
 
+def splits(symbol):
+    """The days the shares split in the last five years, 'YYYY-MM-DD', keyless."""
+    r = _get(f"/v8/finance/chart/{ysym(symbol)}", {"range": "5y", "interval": "3mo", "events": "split"})
+    try:
+        ev = ((r.json().get("chart", {}).get("result") or [{}])[0].get("events") or {}).get("splits") or {} if r else {}
+        return sorted(datetime.fromtimestamp(x["date"], tz=timezone.utc).strftime("%Y-%m-%d") for x in ev.values())
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def estimates(symbol):
     """The street's averages for this fiscal year and next, in the Estimates tab's shape:
     [{date, revenueAvg, epsAvg, numAnalystsEps, numAnalystsRevenue}]. From quoteSummary's earnings
@@ -214,9 +259,10 @@ def news(symbol, n=12):
 
 def summary(symbol, modules):
     """quoteSummary modules for one symbol -> {module: {...}} or {}."""
-    if not _auth():
+    if resting() or not _auth():
         return {}
     try:
+        _wait_turn()
         r = _Y["session"].get(
             f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{ysym(symbol)}",
             params={"modules": ",".join(modules), "crumb": _Y["crumb"]}, timeout=15)
@@ -248,8 +294,65 @@ def tidy(x):
     return round(x, 6 - int(math.floor(math.log10(abs(x)))))
 
 
+def _batch_quote(symbol, meta, closes):
+    price = _num(meta.get("regularMarketPrice"))
+    if price is None or price <= 0:
+        return None
+    closes = [c for c in closes if c is not None]
+    prev = tidy(closes[-2]) if len(closes) >= 2 else tidy(_num(meta.get("previousClose")) or _num(meta.get("chartPreviousClose")))
+    return {"code": symbol, "exch": meta.get("exchangeName") or "",
+            "name": meta.get("longName") or meta.get("shortName"), "currency": meta.get("currency") or "",
+            "ltp": price, "prev": prev,
+            "day_pct": ((price - prev) / prev * 100) if prev else None,
+            "chg": (price - prev) if prev else None,
+            "open": None, "high": _num(meta.get("regularMarketDayHigh")), "low": _num(meta.get("regularMarketDayLow")),
+            "ttq": _num(meta.get("regularMarketVolume")),
+            "yhigh": _num(meta.get("fiftyTwoWeekHigh")), "ylow": _num(meta.get("fiftyTwoWeekLow")),
+            "vs50": None, "vs200": None, "mcap": None, "ts": datetime.now().strftime("%H:%M:%S")}
+
+
+def quotes(symbols):
+    """Quotes for a whole list, twenty names to a request, keyless: {symbol: quote}. A name Yahoo
+    does not know is left out. quote() and the desk's per-name reads use these for a few seconds,
+    so a loop over a list costs one request instead of one a name."""
+    out, need, now = {}, [], time.time()
+    for x in dict.fromkeys(symbols):
+        hit = _quotes.get(x)
+        if hit and now - hit[0] < KEEP:
+            out[x] = dict(hit[1])
+        else:
+            need.append(x)
+    for i in range(0, len(need), 20):
+        part = {ysym(x): x for x in need[i:i + 20]}
+        r = _get("/v7/finance/spark", {"symbols": ",".join(part), "range": "5d", "interval": "1d"})
+        try:
+            rows = (r.json().get("spark") or {}).get("result") or [] if r else []
+        except Exception:  # noqa: BLE001
+            rows = []
+        for row in rows:
+            x = part.get(row.get("symbol"))
+            res = (row.get("response") or [None])[0]
+            if not x or not res:
+                continue
+            closes = [_num(c) for c in (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])]
+            q = _batch_quote(x, res.get("meta") or {}, closes)
+            if q:
+                _quotes[x] = (time.time(), q)
+                out[x] = dict(q)
+    return out
+
+
+def fresh_quote(symbol):
+    """The batch's quote for this name when it is a few seconds old, else None."""
+    hit = _quotes.get(symbol)
+    return dict(hit[1]) if hit and time.time() - hit[0] < KEEP else None     # a copy: a caller renames it
+
+
 def quote(symbol):
     """One quote in the watch-grid schema (the shape the desk prices books with)."""
+    q = fresh_quote(symbol)
+    if q:
+        return q
     meta, rows = chart(symbol, "5d", "1d")
     price = _num(meta.get("regularMarketPrice"))
     if price is None or price <= 0:
@@ -466,9 +569,11 @@ def statements(symbol, years=6):
     types = ",".join(p + y for p in ("annual", "quarterly") for _, y, _ in pairs)
     now = int(time.time())
     try:
-        r = requests.get(f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ysym(symbol)}",
-                         params={"type": types, "period1": now - years * 365 * 86400, "period2": now},
-                         headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        # the start is a whole day, so a second look within seconds is the same question
+        r = _get(f"/ws/fundamentals-timeseries/v1/finance/timeseries/{ysym(symbol)}",
+                 {"type": types, "period1": (now // 86400 - years * 365) * 86400, "period2": (now // 86400 + 1) * 86400}, timeout=20)
+        if r is None:
+            return {}
         res = (r.json().get("timeseries") or {}).get("result") or []
     except Exception:  # noqa: BLE001
         return {}

@@ -63,6 +63,8 @@ import markets                     # the market layer: one file per home market
 import holdings as desk_holdings   # every source the reader's positions come from, in any market
 import fred                        # FRED, keyless
 import freefeed          # keyless Yahoo fallbacks for the US pages
+import sec_facts         # revenue and EPS from the company's own filings, for the free statements
+import sources as desk_sources
 import sec_form4         # keyless Form 4 from EDGAR
 import house_ptr         # keyless House trading disclosures
 import notes as desk_notes   # the research vault: notes and files in data/research, linked to names and projects
@@ -427,32 +429,20 @@ def fetch_us_quote(symbol):
 # One request quotes the whole list, so a ten-second cadence is polite. Needs a
 # session cookie + crumb; when Yahoo throttles the crumb, we fall back to a
 # parallel FMP sweep (10s full-grid refresh) until the next crumb attempt.
-_yahoo = {"session": None, "crumb": None, "next_try": 0.0}
+_yahoo = freefeed._Y      # one session for the whole desk: a refusal seen by one screen is known to all
+
+
 def _yahoo_auth():
-    if time.time() < _yahoo["next_try"]:
-        return False
-    try:
-        s = requests.Session()
-        s.headers.update(freefeed.UAS[freefeed._ua["i"]])   # the browser string Yahoo last answered
-        s.get("https://fc.yahoo.com", timeout=10)
-        crumb = s.get("https://query1.finance.yahoo.com/v1/test/getcrumb",
-                      timeout=10).text.strip()
-        if crumb and "Too Many" not in crumb and len(crumb) <= 16:
-            _yahoo.update(session=s, crumb=crumb)
-            print("  Yahoo batch quotes: ON (crumb ok); Watch·US refreshes every ~10s in-session")
-            return True
-    except Exception:  # noqa: BLE001
-        pass
-    _yahoo.update(session=None, crumb=None, next_try=time.time() + 600)
-    return False
+    return freefeed._auth()
 
 
 def fetch_us_batch(symbols):
     """All US names in ONE Yahoo v7 call, normalized to the watch schema.
     None = batch path unavailable (caller falls back to FMP)."""
-    if not _yahoo["session"] and not _yahoo_auth():
+    if freefeed.resting() or (not _yahoo["session"] and not _yahoo_auth()):
         return None
     try:
+        freefeed._wait_turn()
         r = _yahoo["session"].get(
             "https://query1.finance.yahoo.com/v7/finance/quote",
             params={"symbols": ",".join(freefeed.ysym(x) for x in symbols), "crumb": _yahoo["crumb"]},
@@ -551,10 +541,8 @@ def search_symbols(q, region):
                 pass
         m = _market()
         try:
-            resp = requests.get(
-                "https://query1.finance.yahoo.com/v1/finance/search",
-                params={"q": q, "quotesCount": 20, "newsCount": 0},
-                headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()
+            r = freefeed._get("/v1/finance/search", {"q": q, "quotesCount": 20, "newsCount": 0}, timeout=10)
+            resp = r.json() if r is not None else {}
         except Exception:  # noqa: BLE001
             resp = {}
         wanted = set()
@@ -813,6 +801,53 @@ def build_calendar():
     home = (cache_peek("results_home") or {}).get("rows") or []
     macro = (cache_peek("econcal") or {}).get("rows") or []
     return calendar_desk.build(calendar_universe(), home_results=home, macro=macro)
+
+
+def build_today():
+    """Your names today, the first panel on Desk · Home: what moved, what was filed and what is
+    coming, on every name the reader holds or watches. It gathers what the lists, the book and
+    the Calendar have already read; only a broker's lines may cost one request for twenty names."""
+    held = {p["symbol"] for m in ("us", "global") for p in book_positions(m)}
+    book = {p["symbol"]: p for p in (cache_peek("book") or {}).get("positions", []) if not p.get("example")}
+    held |= set(book) | {p["symbol"] for p in desk_holdings.positions(DATA_DIR)}
+    snap = load_last_snapshot() or {}
+    at = snap.get("at")
+    fresh = isinstance(at, (int, float)) and time.time() - at < 20 * 3600
+    owned = [r for a in ((snap.get("data") or {}).get("accounts") or {}).values() for r in a.get("equity") or [] if r.get("code")]
+    held |= {str(r["code"]).upper() for r in owned} | {str(r["ysym"]).upper() for r in owned if r.get("ysym")}
+    with _watch_lock:
+        lists = [("home", dict(WATCH)), ("us", dict(WATCH_US)), ("global", dict(WATCH_GLOBAL))]
+    moves, seen = [], set()
+    for region, rows in lists:
+        for code, q in rows.items():
+            # an index, a currency, a coin or a contract is the market, not one of the reader's names
+            if code in seen or any(ch in code for ch in "^=") or code.endswith("-USD") or q.get("day_pct") is None or q.get("ltp") is None:
+                continue
+            seen.add(code)
+            moves.append({"symbol": code, "region": region, "name": q.get("name") or "", "ltp": q["ltp"],
+                          "day_pct": q["day_pct"], "held": code in held})
+    for code, p in book.items():
+        if code not in seen and p.get("day_pct") is not None:
+            moves.append({"symbol": code, "region": "us" if "." not in code else "global", "name": p.get("name") or "",
+                          "ltp": p.get("ltp"), "day_pct": p["day_pct"], "held": True})
+    # the broker's own lines: the same free-feed mark the account block below shows, twenty names
+    # to a request, else the broker's figure when its last read is today's
+    own = {str(r.get("ysym") or r["code"]).upper(): r for r in owned if str(r["code"]).upper() not in seen and str(r.get("ysym") or "").upper() not in seen}
+    live = freefeed.quotes([c for c, r in own.items() if r.get("ysym")]) if own else {}
+    for code, r in own.items():
+        q = live.get(code) or (r if fresh else {})
+        if q.get("day_pct") is not None and q.get("ltp") is not None:
+            moves.append({"symbol": code, "region": "global" if "." in code else "us" if r.get("ysym") else "home",
+                          "name": r.get("name") or q.get("name") or "", "ltp": q["ltp"], "day_pct": q["day_pct"], "held": True})
+    moves.sort(key=lambda r: -abs(r["day_pct"]))
+    cal = cache_peek("calendar") or {}
+    month_on = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
+    filed = cal.get("landed", [])           # newest first, the Calendar's own thirty days
+    return {"moves": moves[:8], "priced": len(moves),
+            "filed": filed[:8], "filed_n": len(filed),
+            "coming": [r for r in cal.get("upcoming", []) if r["date"] <= month_on][:8],
+            "calendar_ready": bool(cal), "calendar_failed": len(cal.get("failed") or []),
+            "resting": freefeed.resting(), "ts": datetime.now().strftime("%Y-%m-%d %H:%M")}
 
 
 def task_alerts():
@@ -1084,38 +1119,8 @@ def cached_candles(sym, rng, itv):
 
 
 def _yahoo_candles(ysym, rng, interval):
-    """Candles for any Yahoo symbol, ascending, the chart's row shape. Goes
-    through freefeed first; when that is resting after a rate limit, one plain
-    call of its own, so a home ticker page is not blank for five minutes
-    because a US page tripped the limit."""
-    _, rows = freefeed.chart(ysym, rng, interval)
-    if rows:
-        return rows
-    try:
-        r = requests.get(f"https://query2.finance.yahoo.com/v8/finance/chart/{freefeed.ysym(ysym)}",
-                         params={"range": rng, "interval": interval},
-                         headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        res = (r.json().get("chart", {}).get("result") or [None])[0]
-    except Exception:  # noqa: BLE001
-        return []
-    if not res:
-        return []
-    ts = res.get("timestamp") or []
-    q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
-    off = (res.get("meta") or {}).get("gmtoffset") or 0
-    daily = interval.endswith(("d", "wk", "mo"))
-    out = []
-    for i, t in enumerate(ts):
-        c = _num((q.get("close") or [None] * len(ts))[i])
-        if c is None:
-            continue
-        d = datetime.fromtimestamp(t + off, tz=timezone.utc)
-        out.append({"date": d.strftime("%Y-%m-%d" if daily else "%Y-%m-%d %H:%M"), "price": c,
-                    "o": _num((q.get("open") or [None] * len(ts))[i]),
-                    "h": _num((q.get("high") or [None] * len(ts))[i]),
-                    "l": _num((q.get("low") or [None] * len(ts))[i]),
-                    "v": _num((q.get("volume") or [None] * len(ts))[i])})
-    return out
+    """Candles for any Yahoo symbol, ascending, the chart's row shape."""
+    return freefeed.chart(ysym, rng, interval)[1]
 
 
 CURRENCY_SYMBOLS = {"USD": "$", "INR": "₹", "GBP": "£", "GBp": "p", "EUR": "€", "JPY": "¥",
@@ -1632,6 +1637,7 @@ def build_fin(symbol):
         # free record, four annual and four quarterly periods, for any listed company anywhere
         free = freefeed.statements(symbol)
         if free.get("inc_a") or free.get("bs_a"):
+            sec_facts.fill(free, sec_facts.read(symbol), freefeed.splits(symbol))
             return {"symbol": symbol, "free": True, "currency": free.get("currency") or "",
                     "inc_a": free["inc_a"], "inc_q": free["inc_q"], "bs_a": free["bs_a"], "bs_q": free["bs_q"],
                     "cf_a": free["cf_a"], "cf_q": free["cf_q"], "divs": freefeed.dividends(symbol), "divs_src": "free",
@@ -1639,7 +1645,7 @@ def build_fin(symbol):
                     # a key over its day's calls, or a provider not answering, is asked again next time
                     "sn_wait": bool(sn and (sn.get("error") or {}).get("kind") in ("limit", "busy", "network", "key")),
                     "note": ((sn_said + " Until then, the" if sn_said else "The")
-                             + " statements come from the free record: the last four years and four quarters, fewer lines than a data provider gives."
+                             + " statements come from the free record: the last four years and four quarters, fewer lines than a data provider gives; EPS for a US company is read from its own SEC filings."
                              + ("" if sn or not os.getenv("FMP_API_KEY", "").strip()
                                 else " The data provider does not carry this name; ratio history, segments, peers and the DCF need one that does."))}
         kind = (freefeed.chart(symbol, "5d", "1d")[0] or {}).get("instrumentType") or ""
@@ -1850,7 +1856,8 @@ def _fin_source():
     reader changed it on Settings) is read again rather than kept for its twelve hours."""
     # "sn2": the bundle that names the peer industry and reads the peers on demand (2026-11-04)
     # "free2": the free record's note no longer names the provider itself; the page adds that line (2026-11-05)
-    return "sn2" if sn_on() else "fmp" if os.getenv("FMP_API_KEY", "").strip() else "free2"
+    # "free3": revenue, EPS and EBITDA put back after the free record stopped carrying them (2026-12-24)
+    return "sn2" if sn_on() else "fmp" if os.getenv("FMP_API_KEY", "").strip() else "free3"
 
 
 # the free feed's instrument types that are not a company
@@ -1941,6 +1948,9 @@ def save_watchlist_global(names):
 
 def fetch_yahoo_quote(symbol):
     """Quote from Yahoo's public chart API. Keyless; be a polite guest."""
+    q = freefeed.fresh_quote(symbol)
+    if q:
+        return q                # its list was just read, twenty names to a request
     try:
         # through the feed's own helper, so a pause and an unknown symbol are told apart
         r = freefeed._get(f"/v8/finance/chart/{symbol}", {"range": "5d", "interval": "1d"})
@@ -1976,15 +1986,11 @@ def fetch_yahoo_quote(symbol):
 
 
 def global_watch_loop():
-    first_cycle = True
     while True:
-        for entry in load_watchlist_global():
-            q = fetch_yahoo_quote(entry["code"])
-            if q:
-                with _watch_lock:
-                    WATCH_GLOBAL[entry["code"]] = q
-            time.sleep(1.5 if first_cycle else 3)   # keyless API: gentle after the fill
-        first_cycle = False
+        got = freefeed.quotes([e["code"] for e in load_watchlist_global()])
+        if got:
+            with _watch_lock:
+                WATCH_GLOBAL.update(got)
         time.sleep(90)      # a full pass every two minutes or so: the free feed is delayed on most of these exchanges anyway
 
 
@@ -1992,6 +1998,10 @@ def build_usbook():
     """The US side of Desk · Book, priced live: the panel on Desk · Home."""
     book = load_book()
     rows = []
+    with _watch_lock:
+        freefeed_names = [p["symbol"] for p in us_book_positions() if p["symbol"] not in WATCH_US]
+    if freefeed_names:
+        freefeed.quotes(freefeed_names)
     for p in us_book_positions():
         q = None
         with _watch_lock:
@@ -2011,14 +2021,14 @@ def build_usbook():
     cash = sum(float(c.get("amount") or 0) for c in book.get("cash", [])
                if str(c.get("currency", "")).upper() == "USD")
     total = deployed + cash
-    # The US desk sits on Desk · Home only where it has something of the reader's: the home
-    # market is the US, a US broker is connected, a US name is on Desk · Book, or the reader put a
+    # The US desk sits on Desk · Home where it has something of the reader's: the home
+    # market is the US or not picked yet, a US broker is connected, a US name is on Desk · Book, or the reader put a
     # name of their own on Watch · US (the ten starters that ship do not count). Elsewhere Home
     # stays the home market's, with one line saying how the US desk gets there.
     m = _market()
     us_broker = any(str(mod.META.get("region", "")).lower() == "us" for mod in MODS.values() if mod is not None)
     added = [n["code"] for n in load_watchlist_us() if n["code"] not in US_WATCH_STARTERS]
-    show = bool(rows) or (m is not None and m.META.get("id") == "us") or us_broker or bool(added)
+    show = bool(rows) or m is None or m.META.get("id") == "us" or us_broker or bool(added)
     return {
         "cash": cash, "positions": rows,
         "deployed": deployed, "total": total,
@@ -2075,14 +2085,14 @@ def us_watch_loop():
         if spend:
             _fmp_sweep["at"] = time.time()
         pick = (lambda c: fetch_us_quote(c) or freefeed.quote(c)) if spend else freefeed.quote
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        freefeed.quotes(names)          # the free feed's share, twenty names to a request
+        with ThreadPoolExecutor(max_workers=4) as ex:
             for code, q in zip(names, ex.map(pick, names)):
                 if q:
                     with _watch_lock:
                         WATCH_US[code] = q
-        nap = 10 if (open_ or first_cycle) else 120
         first_cycle = False
-        time.sleep(nap)
+        time.sleep(30 if open_ else 120)
 
 
 def _stream_healthy():
@@ -2103,6 +2113,7 @@ def watch_loop():
         names = load_watchlist()
         quote_hook = _home_broker_quotes()
         if quote_hook is None:
+            freefeed.quotes([e["code"] for e in names])
             for entry in names:
                 q = _home_quote(entry["code"], entry.get("exch") or None)
                 if q:
@@ -2211,6 +2222,8 @@ def _fill_marks(rows):
     broker's own field can read zero after the close (Alpaca's change_today) or
     measure from a different base, and then Desk · Home disagreed with Watch on
     the same name."""
+    now = time.time()
+    freefeed.quotes([e["ysym"] for e in rows if e.get("ysym") and (e.get("ltp") is None or now - _PREV_CLOSE.get(e["ysym"], (0,))[0] >= 900)])
     for e in rows:
         if e.get("ltp") is None and e.get("ysym"):
             q = fetch_yahoo_quote(e["ysym"])
@@ -3393,16 +3406,34 @@ def save_book(book):
             json.dump(book, fh, indent=2)
 
 
+BOOK_QUOTES_PATH = os.path.join(HERE, "cache", "book_quotes.json")
+_book_last = {"rows": None}
+
+
 def _book_quote(symbol):
+    """The live quote, or the last one the desk read with the time it was taken (`as_of`), so
+    the book keeps its value while the free feed rests instead of reading "no quote"."""
+    if _book_last["rows"] is None:
+        try:
+            with open(BOOK_QUOTES_PATH) as fh:
+                _book_last["rows"] = json.load(fh)
+        except (OSError, ValueError):
+            _book_last["rows"] = {}
     with _watch_lock:
         q = WATCH_GLOBAL.get(symbol)
-    return q or fetch_yahoo_quote(symbol) or freefeed.quote(symbol)
+    q = q or fetch_yahoo_quote(symbol)
+    if q:
+        _book_last["rows"][symbol] = {"at": datetime.now().strftime("%Y-%m-%d %H:%M"), "q": q}
+        return q
+    kept = _book_last["rows"].get(symbol)
+    return dict(kept["q"], as_of=kept["at"]) if kept else None
 
 
 def build_book():
     """Price data/book.json through Yahoo, one currency group at a time."""
     book = load_book()
     rows = []
+    freefeed.quotes([p["symbol"] for p in book.get("positions", []) if p.get("symbol") and p.get("shares")])
     for p in book.get("positions", []):
         try:
             shares = float(p.get("shares") or 0)
@@ -3424,9 +3455,13 @@ def build_book():
             "day_pnl": ((ltp - prev) * shares) if (ltp is not None and prev) else None,
             "pnl": (value - cost) if value is not None else None,
             "pnl_pct": ((value - cost) / cost * 100) if (value is not None and cost) else None,
-            "example": bool(p.get("example")),
+            "example": bool(p.get("example")), "as_of": (q or {}).get("as_of"),
         })
-        time.sleep(0.3)      # keyless feed: polite
+    try:
+        with open(BOOK_QUOTES_PATH, "w") as fh:
+            json.dump({r["symbol"]: _book_last["rows"][r["symbol"]] for r in rows if r["symbol"] in (_book_last["rows"] or {})}, fh)
+    except OSError:
+        pass
     cash = {c.get("currency", "").upper(): float(c.get("amount") or 0)
             for c in book.get("cash", []) if c.get("currency")}
     groups = []
@@ -3503,24 +3538,16 @@ def symbol_search(q):
     if hit and time.time() - hit[0] < 3600:
         return hit[1]
     hits, ok = [], False
-    # A plain agent string on purpose: the quote poller's browser string gets
-    # rate-limited by Yahoo on busy days, and the search must still answer.
-    for host in ("query2", "query1"):
-        try:
-            r = requests.get(f"https://{host}.finance.yahoo.com/v1/finance/search",
-                             params={"q": freefeed.ysym(q), "quotesCount": 8, "newsCount": 0, "listsCount": 0},
-                             headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-            if r.status_code != 200:
+    r = freefeed._get("/v1/finance/search", {"q": freefeed.ysym(q), "quotesCount": 8, "newsCount": 0, "listsCount": 0}, timeout=8)
+    try:
+        for x in (r.json().get("quotes") or []) if r is not None else []:
+            if x.get("quoteType") not in ("EQUITY", "ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE"):
                 continue
-            for x in r.json().get("quotes") or []:
-                if x.get("quoteType") not in ("EQUITY", "ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "FUTURE"):
-                    continue
-                hits.append({"symbol": x.get("symbol"), "name": x.get("longname") or x.get("shortname") or "",
-                             "exch": x.get("exchDisp") or x.get("exchange") or "", "type": x.get("quoteType")})
-            ok = True
-            break
-        except Exception:  # noqa: BLE001
-            continue
+            hits.append({"symbol": x.get("symbol"), "name": x.get("longname") or x.get("shortname") or "",
+                         "exch": x.get("exchDisp") or x.get("exchange") or "", "type": x.get("quoteType")})
+        ok = r is not None
+    except Exception:  # noqa: BLE001
+        pass
     out = {"q": q, "hits": hits}
     if ok:
         if len(_symsearch_cache) > 500:
@@ -3593,8 +3620,9 @@ def _fetch_sector_yahoo(ysym):
     symbol as the fallback. Either can be empty for small names."""
     if not ysym:
         return None
-    if _yahoo["session"] or _yahoo_auth():
+    if not freefeed.resting() and (_yahoo["session"] or _yahoo_auth()):
         try:
+            freefeed._wait_turn()
             r = _yahoo["session"].get(
                 f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{ysym}",
                 params={"modules": "assetProfile", "crumb": _yahoo["crumb"]}, timeout=15)
@@ -4377,7 +4405,7 @@ def settings_state():
 # ---------------------------------------------------------------- the Ask box
 # What the Ask box reads for each screen, the same addresses the /agent page lists.
 ASK_READS = {
-    "/": ("Desk · Home", ["/api/snapshot", "/api/alerts", "/api/usbook", "/api/earnings", "/api/insiders"]),
+    "/": ("Desk · Home", ["/api/today", "/api/snapshot", "/api/alerts", "/api/usbook", "/api/earnings", "/api/insiders"]),
     "/book": ("Desk · Book", ["/api/book"]),
     "/risk": ("Risk", ["/api/risk"]),
     "/watch": ("Watch", ["/api/watch?list={list}", "/api/results_home"]),
@@ -4760,11 +4788,11 @@ def build_guide():
     loc = desk_notes.vault_location()
     has_book = False
     try:
-        has_book = bool(brokers.active_id()) or any(p.get("shares") for p in load_book().get("positions", []))
+        has_book = bool(brokers.active_id()) or any(p.get("shares") and not p.get("example") for p in load_book().get("positions", []))
     except Exception:  # noqa: BLE001
         pass
     rd = ask_ready()
-    has_ai = rd["ready"] or bool(rd.get("doors"))
+    has_ai = rd["ready"] or bool(rd.get("default_door"))     # picked, not merely known to the desk
     has_note = any(not n.get("example") for n in desk_notes.index().values())
     steps = [
         {"key": "vault", "label": "Where your research lives", "href": "/settings#vault",
@@ -5158,6 +5186,10 @@ class Handler(BaseHTTPRequestHandler):
                 q = (qs.get("q", [""])[0] or "")
                 self._send(json.dumps({"results": search_symbols(q, region)}).encode(),
                            "application/json")
+            elif path == "/api/today":
+                self._send(json.dumps(build_today()).encode(), "application/json")
+            elif path == "/api/sources":
+                self._send(json.dumps(desk_sources.check()).encode(), "application/json")
             elif path == "/api/earnings":
                 self._send(json.dumps(_cached("earn", EARN_TTL, build_earnings)).encode(), "application/json")
             elif path in ("/api/results_home", "/api/earnings_in"):

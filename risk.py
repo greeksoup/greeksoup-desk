@@ -18,7 +18,7 @@ Method (stated on the page too):
 import math
 from datetime import datetime, timezone
 
-import requests
+import freefeed
 
 WINDOW = 252          # ~1 trading year
 MIN_OVERLAP = 40      # fewer aligned days than this -> stat reported as null
@@ -28,10 +28,9 @@ def yahoo_history(symbol):
     """Two years of daily closes from Yahoo's public chart API, ascending
     [(YYYY-MM-DD, close)]. Keyless; the caller caches."""
     try:
-        r = requests.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-            params={"range": "2y", "interval": "1d"},
-            headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        r = freefeed._get(f"/v8/finance/chart/{symbol}", {"range": "2y", "interval": "1d"})
+        if r is None:
+            return []
         res = (r.json().get("chart", {}).get("result") or [None])[0]
         if not res:
             return []

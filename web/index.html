@@ -160,6 +160,21 @@ footer b{color:var(--ink2)}
 .ecard .when{font-size:11px;color:var(--ink2);margin-top:4px}
 .ecard .pur{font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5;
   white-space:normal}
+.today{margin-bottom:16px}
+.today .sub a,.today h3 a{color:var(--ink2);text-decoration:underline;text-underline-offset:2px}
+.today .t3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.today .t3>div{padding:12px 15px 14px}
+.today .t3>div+div{border-left:1px solid var(--line)}
+.today h3{font-size:11.5px;font-weight:600;color:var(--muted);margin:0 0 7px;display:flex;justify-content:space-between;gap:8px}
+.today .tr{display:flex;align-items:baseline;gap:9px;padding:4px 0;font-size:12.5px;min-width:0}
+.today .tr>a{color:var(--ink);font-weight:700;text-decoration:none;flex:0 0 auto}
+.today .tr>a:hover,.today .tf:hover{color:var(--accent)}
+.today .tn{color:var(--ink2);flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.today .tf{color:inherit;text-decoration:none}
+.today .td{color:var(--muted);font-size:11.5px;flex:0 0 auto}
+.today .own{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:0 0 auto;align-self:center}
+.today .tw{color:var(--muted);font-size:12px;line-height:1.55}
+@media(max-width:900px){.today .t3{grid-template-columns:1fr}.today .t3>div+div{border-left:0;border-top:1px solid var(--line)}}
 </style>
 <link rel="stylesheet" href="/assets/calm.css">
 </head>
@@ -179,6 +194,8 @@ footer b{color:var(--ink2)}
 <div class="ticker"><div class="ticker-track mono" id="ticker"></div></div>
 
 <main>
+  <div id="guidehost"></div>
+  <div id="today"></div>
   <div id="app" class="loading">Connecting to desk&hellip;</div>
   <div id="usdesk"></div>
 </main>
@@ -502,7 +519,7 @@ function render(snap){
       <h3>No broker connected right now</h3>
       <p>This screen shows a broker account: holdings, open futures, cash and margin, priced live. Three ways to get a book on the desk.</p>
       <p style="margin-top:8px"><b>Without a broker:</b> open <a href="/book" style="color:var(--accent)">Desk · Book</a> and add your holdings by hand with Yahoo symbols (AAPL, MC.PA, 0700.HK). Prices come from Yahoo's free feed, no key needed, any market.</p>
-      <p style="margin-top:8px"><b>With your broker:</b> open <a href="/settings" style="color:var(--accent)">Settings</a> and pick it from the list. The desk connects to fifteen brokers as it comes, read-only, with what each one hands out from its own dashboard: Alpaca, Angel One, Charles Schwab, Dhan, Groww, ICICI Direct, Interactive Brokers, Longbridge, Questrade, Saxo Bank, tastytrade, Tradier, Trading 212, Upstox and Zerodha. Settings says which of them ask for a fresh login every trading day, which is why this notice can also appear in the morning.</p>
+      <p style="margin-top:8px"><b>With your broker:</b> open <a href="/settings" style="color:var(--accent)">Settings</a> and pick it from the list. The desk connects to sixteen brokers as it comes, read-only, with what each one hands out from its own dashboard: Alpaca, Angel One, Charles Schwab, Dhan, Groww, ICICI Direct, Interactive Brokers, Longbridge, Questrade, Robinhood, Saxo Bank, tastytrade, Tradier, Trading 212, Upstox and Zerodha. Settings says which of them ask for a fresh login every trading day, which is why this notice can also appear in the morning.</p>
       <p style="margin-top:8px"><b>With any other broker</b> that offers an API: open the desk folder in your AI agent and ask it to write the broker's file from its documentation; Settings lists the ones the desk knows about and the way in for each. Until then this screen stays dark and every other screen works.</p></div>`;
     document.getElementById("ticker").innerHTML="";
     return;
@@ -597,6 +614,24 @@ function render(snap){
   applyFlashes(app);
   bindSort(app);
 }
+
+/* ---------- your names today ---------- */
+const DAYNAME=d=>{ const t=new Date(d+"T12:00:00"); return isNaN(t)?d:t.toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short"}); };
+async function pullToday(){
+  let d; try{ d=await (await fetch("/api/today",{cache:"no-store"})).json(); }catch(e){ return; }
+  const link=(r,reg)=>`<a href="/t?symbol=${encodeURIComponent(r.ysym||r.symbol)}&region=${reg||((r.ysym||r.symbol).includes(".")?"global":"us")}">${_h(r.symbol)}</a>`;
+  const own=r=>r.held||r.tag==="held"?'<i class="own" title="on your book"></i>':"";
+  const wait=t=>`<div class="tw">${t}</div>`;
+  const moves=d.moves.length?d.moves.map(r=>`<div class="tr">${own(r)}${link(r,r.region)}<span class="tn">${_h(r.name)}</span><b class="mono ${r.day_pct>0?"pos":r.day_pct<0?"neg":""}">${r.day_pct>0?"+":""}${r.day_pct.toFixed(2)}%</b></div>`).join("")
+    :wait(d.resting?"The free price feed is resting and is asked again within five minutes.":"Reading the prices on your lists…");
+  const filed=d.filed.length?d.filed.map(r=>`<div class="tr">${own(r)}${link(r)}<span class="tn">${r.url&&/^https:/.test(r.url)?`<a class="tf" href="${_h(r.url)}" target="_blank" rel="noopener">${_h(r.what)}</a>`:_h(r.what)}</span><span class="td">${_h(DAYNAME(r.date))}</span></div>`).join("")
+    :wait(d.calendar_ready?"Nothing filed at the SEC on your names in the last thirty days.":"Reading the filings on your names…");
+  const coming=d.coming.length?d.coming.map(r=>`<div class="tr">${own(r)}${link(r)}<span class="tn">${_h(r.what)}</span><span class="td">${_h(DAYNAME(r.date))}</span></div>`).join("")
+    :wait(!d.calendar_ready?"Reading the dates on your names…":d.calendar_failed?"The dates could not all be read this time. They are asked for again within fifteen minutes.":"No results or dividend dates in the next thirty days.");
+  document.getElementById("today").innerHTML=`<section class="panel today"><div class="panel-h"><h2>Your names today</h2><span class="sub">every name on your lists and Desk · Book · <a href="/watch?list=us">edit the list</a></span></div>
+    <div class="t3"><div><h3>Moved most, last session</h3>${moves}</div><div><h3>Filed in the last 30 days${d.filed_n>d.filed.length?` <a href="/calendar">all ${d.filed_n}</a>`:""}</h3>${filed}</div><div><h3>Coming in the next 30 days <a href="/calendar">calendar</a></h3>${coming}</div></div></section>`;
+}
+pullToday(); setInterval(pullToday,60000); setTimeout(pullToday,12000);
 
 /* ---------- polling ---------- */
 async function pull(){

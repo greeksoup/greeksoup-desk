@@ -12,7 +12,6 @@ import os
 import platform
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import time
@@ -44,14 +43,6 @@ def say(mark, text):
         looks += 1
     lines.append(f"[{mark}] {text}")
     print(lines[-1])
-
-
-def _tls():
-    try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:  # noqa: BLE001
-        return ssl.create_default_context()
 
 
 def read_env():
@@ -135,7 +126,7 @@ def main():
     broker = env.get("BROKER") or "(none)"
     say(OK, f"broker: {broker}; home market: {env.get('HOME_MARKET') or '(follows the broker)'}")
     keys_set = sorted(k for k, val in env.items() if val and (k.endswith(("_KEY", "_SECRET", "_TOKEN")) or k in ("FMP_API_KEY", "DATA_API_KEY", "AI_API_KEY")))
-    say(OK, "keys set (names only): " + (", ".join(keys_set) if keys_set else "none; twelve of the fourteen screens run without one"))
+    say(OK, "keys set (names only): " + (", ".join(keys_set) if keys_set else "none; fifteen of the sixteen screens run without one"))
     say(OK, f"data provider: {env.get('DATA_PROVIDER') or '(none)'}; AI: {env.get('AI_PROVIDER') or '(none)'}; auto-update: {env.get('DESK_AUTO_UPDATE') or 'off'}")
 
     # is it running
@@ -280,31 +271,14 @@ def main():
 
     # the network, small and anonymous
     if not OFFLINE:
-        probes = [("GitHub (the version check)", f"https://raw.githubusercontent.com/{REPO}/main/VERSION"),
-                  ("SEC EDGAR", "https://www.sec.gov/"),
-                  ("Yahoo Finance quotes", "https://query1.finance.yahoo.com/")]
-        for label, url in probes:
-            try:
-                req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "GreekSoup doctor"})
-                # the certificates the desk itself uses (certifi): Python from python.org on a Mac
-                # has none of its own, so a bare probe failed on every site the desk reads fine
-                with urllib.request.urlopen(req, timeout=6, context=_tls()) as r:
-                    say(OK, f"{label} reachable ({r.status})")
-            except urllib.error.HTTPError as exc:
-                say(OK if exc.code < 500 else WARN, f"{label} answered {exc.code}")
-            except Exception as exc:  # noqa: BLE001
-                say(WARN, f"{label} not reachable from here ({type(exc).__name__})")
-        # FRED stalls Python's own requests but serves curl, which is how the desk reads it,
-        # so the check asks the same way (a Python probe here timed out on every computer)
+        # each source is asked for a small real answer and read, since one can answer and still
+        # have dropped the line a screen needs; the desk's own packages do the asking
         try:
-            r = subprocess.run(["curl", "-s", "-m", "15", "-o", os.devnull, "-w", "%{http_code}",
-                                "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
-            code = (r.stdout or "").strip()
-            say(OK if code == "200" else WARN, "FRED reachable (200)" if code == "200"
-                else f"FRED did not answer the way the desk reads it ({code or 'no answer'})")
-        except (OSError, subprocess.SubprocessError) as exc:
-            say(WARN, f"FRED not checked: curl did not run ({type(exc).__name__})")
+            import sources
+            for x in sources.check()["rows"]:
+                say(OK if x["state"] == "ok" else WARN, f"{x['name']}: {x['text']}")
+        except ImportError as exc:
+            say(WARN, f"the sources were not checked: {exc}")
 
     print()
     if problems:

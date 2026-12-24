@@ -170,7 +170,7 @@ async function load(){
     for(const p of ps){
       h+=`<tr><td class="name"><b>${esc(p.symbol)}</b><span class="cc">${esc(p.currency||"")}</span>${p.example?'<span class="cc" title="an example line; Clear the book removes it">EXAMPLE</span>':""}<span class="co">${esc(p.name||"")}${p.exch?" · "+esc(p.exch):""}</span></td>
         <td class="mono">${num(p.shares,p.shares%1?3:0)}</td><td class="mono">${num(p.avg_cost)}</td>
-        <td class="mono">${p.ltp==null?'<span class="dim">no quote</span>':num(p.ltp)}</td>
+        <td class="mono">${p.ltp==null?'<span class="dim">no quote</span>':num(p.ltp)}${p.as_of?`<span class="co" title="The free feed is resting; this is the last price the desk read">as of ${esc(p.as_of.slice(5))}</span>`:""}</td>
         <td class="mono ${cls(p.day_pct)}">${pct(p.day_pct)}</td>
         <td class="mono">${p.value==null?"—":num(p.value,0)}</td>
         <td class="mono ${cls(p.pnl,0.5)}">${p.pnl==null?"—":num(p.pnl,0)}</td>

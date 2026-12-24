@@ -106,7 +106,13 @@ def active_ids():
         return [bid]
     if bid in ("", "none"):
         for cand in REGISTRY:
-            if configured(cand):
+            # a broker that asks for no key (Robinhood signs in on its own page) is always
+            # "configured", so it counts only when the reader picked it: before this every new
+            # desk with no broker was taken for a Robinhood one, with the US as its home market
+            # (one signed in before that is kept: its sign-in file says the reader chose it)
+            m = load(cand)
+            asks = m and any(f.get("required", True) for f in m.META["fields"])
+            if configured(cand) and (asks or os.path.isfile(token_path(cand))):
                 return [cand]
     return []
 
